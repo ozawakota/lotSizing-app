@@ -1,5 +1,5 @@
 // 相場変動通知（外貨ex 準拠）の純粋ドメインロジック。
-// 仕様: 対象ペアの Bid レートについて「過去15分以内の高値 − 安値 ≥ しきい値」で発火。
+// 仕様: 対象ペアのスポット価格について「過去15分以内の高値 − 安値 ≥ しきい値」で発火。
 // 発火後はそのペアの測定を休止（クールダウン）する。既定 15 分、ペアごとに cooldownMs で変えられる。
 //
 // しきい値はペアごとに持つ:
@@ -7,13 +7,13 @@
 //  - XAU/USD（ゴールド）は pip 概念が合わないため「ドル」で判定（1単位=1ドル、しきい値=ドル）。
 //    価格が高く（数千ドル）8ドル（約0.2%）では鳴りすぎたため、20ドル（約0.5%）・休止 60 分にしている。
 //
-// Worker(Cron 毎分) が OANDA practice から Bid を取得し、本モジュールで判定する。
+// Worker(Cron 毎分) が Yahoo Finance(FX 3ペア) と gold-api(XAU/USD) からスポット価格を取得し、
+// 本モジュールで判定する（いずれもキーレス。OANDA は日本から利用できないため不使用）。
 // 判定は副作用のない純関数に閉じ込め、Worker・テストから共有する。
 
 export type AlertPair = 'GBP/JPY' | 'XAU/USD' | 'AUD/USD' | 'GBP/USD';
 
 interface PairConfig {
-  oanda: string; // OANDA v20 の instrument 名（pricing の instruments に渡す）
   pipSize: number; // 1 pip（または1単位）あたりの価格差
   thresholdPips: number; // 発火しきい値（pipSize 単位の個数）
   unit: 'pips' | '円' | 'ドル'; // 通知文の単位表記
@@ -23,18 +23,13 @@ interface PairConfig {
 
 // 対象ペアと判定設定。ここを編集すれば対象の増減・しきい値変更ができる。
 export const PAIR_CONFIG: Record<AlertPair, PairConfig> = {
-  'GBP/JPY': { oanda: 'GBP_JPY', pipSize: 0.01, thresholdPips: 25, unit: 'pips', digits: 3 },
-  'XAU/USD': { oanda: 'XAU_USD', pipSize: 1, thresholdPips: 20, unit: 'ドル', digits: 2, cooldownMs: 60 * 60 * 1000 },
-  'AUD/USD': { oanda: 'AUD_USD', pipSize: 0.0001, thresholdPips: 25, unit: 'pips', digits: 5 },
-  'GBP/USD': { oanda: 'GBP_USD', pipSize: 0.0001, thresholdPips: 25, unit: 'pips', digits: 5 },
+  'GBP/JPY': { pipSize: 0.01, thresholdPips: 25, unit: 'pips', digits: 3 },
+  'XAU/USD': { pipSize: 1, thresholdPips: 20, unit: 'ドル', digits: 2, cooldownMs: 60 * 60 * 1000 },
+  'AUD/USD': { pipSize: 0.0001, thresholdPips: 25, unit: 'pips', digits: 5 },
+  'GBP/USD': { pipSize: 0.0001, thresholdPips: 25, unit: 'pips', digits: 5 },
 };
 
 export const ALERT_PAIRS = Object.keys(PAIR_CONFIG) as AlertPair[];
-
-// OANDA instrument 名の逆引き/一括取得用（例: GBP/JPY → GBP_JPY）。
-export const OANDA_INSTRUMENT: Record<AlertPair, string> = Object.fromEntries(
-  (Object.entries(PAIR_CONFIG) as [AlertPair, PairConfig][]).map(([pair, cfg]) => [pair, cfg.oanda]),
-) as Record<AlertPair, string>;
 
 export const WINDOW_MS = 15 * 60 * 1000; // 相場変動の測定窓（15分）
 export const COOLDOWN_MS = 15 * 60 * 1000; // 発火後の測定休止（15分）
