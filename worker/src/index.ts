@@ -123,6 +123,7 @@ import {
 import {
   computeStructuralStop,
   higherStopLevels,
+  rrTargetSwings,
   RR_MIN,
   RR_MIN_DIRECTION_PROB,
   typicalSpreadPips,
@@ -1234,7 +1235,7 @@ interface MtfTf {
   paPct: number;
   confidence: number;
   breakout: BreakoutProb | null; // レンジ上抜け/下抜け/継続の確率（Jev。失敗時 null）
-  rr: RrSetup | null; // 上位TFスイングを目標にした RR 評価（上位TFが無い/目標無しは null）
+  rr: RrSetup | null; // 上位TFスイング（4時間足は自分の直近の高値・安値）を目標にした RR 評価（目標無しは null）
   volumeLevel: number | null; // 過去の高出来高の節目価格（30m/1h=2日前・4h=2週前付近。出来高無し=null）
   stoch: StochReading | null; // ストキャスティクス(%K/%D)。足から自前計算（算出不可は null）
   roleReversal: RoleReversal | null; // ロールリバーサル・ブレイク信用度（0–100・状態・側）。評価不能は null
@@ -1439,7 +1440,11 @@ const buildMtf = async (env: Env, instrument: string, opts: { light?: boolean; s
     const direction = dowDirection(t.dow);
     if (!direction) return;
     const dirProb = t.breakout ? (direction === 'long' ? t.breakout.up : t.breakout.down) : 100;
-    const higherSwings = timeframes.slice(i + 1).map((h) => ({ swingHigh: h.swingHigh, swingLow: h.swingLow }));
+    // 利確目標は上位足のスイング。一番長い足（4時間足）は自分の足の直近の高値・安値（rrTargetSwings）。
+    const higherSwings = rrTargetSwings(
+      timeframes.slice(i + 1).map((h) => ({ swingHigh: h.swingHigh, swingLow: h.swingLow })),
+      structure,
+    );
     // 損切りは構造的ライン（ピボット＋ATR＋コンフルエンス）。上位足スイング・ロールリバーサル・出来高節目との一致を加点。
     const extraLevels = [
       ...(t.roleReversal ? [{ price: t.roleReversal.level, label: 'ロールリバーサルのライン' }] : []),

@@ -379,11 +379,13 @@ describe('scanStructuralRrAll', () => {
       { tf: '4h' as const, structure: { trend: 'up' as const, swingHigh: 153.0, swingLow: 149.0, currentRate: 150.0 } },
     ];
     const all = scanStructuralRrAll(tfs, 'USD_JPY', 2.5);
-    // 15m・1h は上位TFに目標があり成立。4h は上位TFの目標が無く除外。
-    expect(all.map((r) => r.tf)).toEqual(['15m', '1h']);
+    // 15m・1h は上位TFのスイングが目標。一番長い 4h は自分の直近の高値（153.0）が目標で成立。
+    expect(all.map((r) => r.tf)).toEqual(['15m', '1h', '4h']);
+    expect(all[2].target).toBe(153.0);
     expect(all.every((r) => r.rr >= 2.5)).toBe(true);
-    // 従来の best 版は rr 最大の1件（1h）のみ。
-    expect(scanStructuralRr(tfs, 'USD_JPY', 2.5)!.tf).toBe('1h');
+    // best 版は rr 最大の1件のみ。
+    const best = scanStructuralRr(tfs, 'USD_JPY', 2.5)!;
+    expect(best.rr).toBe(Math.max(...all.map((r) => r.rr)));
   });
 
   it('スプレッド込みでは RR が下がり、ぎりぎりの setup は条件から外れる', () => {
@@ -398,7 +400,8 @@ describe('scanStructuralRrAll', () => {
   });
 
   it('direction を渡すとトレンドより優先（ダウ理論の方向）。null は対象外', () => {
-    const h = { tf: '4h' as const, structure: { trend: 'up' as const, swingHigh: 153.0, swingLow: 147.0, currentRate: 150.0 } };
+    // 4h は目標の供給元としてだけ使う（自分の setup は direction: null で対象外にする）
+    const h = { tf: '4h' as const, structure: { trend: 'up' as const, swingHigh: 153.0, swingLow: 147.0, currentRate: 150.0 }, direction: null };
     const base = { tf: '15m' as const, structure: { trend: 'up' as const, swingHigh: 150.1, swingLow: 149.95, currentRate: 150.0 } };
     // トレンドは up でも、ダウ理論が null（レンジ・転換の兆し）なら対象外
     expect(scanStructuralRrAll([{ ...base, direction: null }, h], 'USD_JPY', 0.1)).toEqual([]);
@@ -411,6 +414,26 @@ describe('scanStructuralRrAll', () => {
     expect(short.map((r) => r.direction)).toEqual(['short']);
     // direction を渡さなければ従来どおりトレンドで決める
     expect(scanStructuralRrAll([base, h], 'USD_JPY', 0.1).map((r) => r.direction)).toEqual(['long']);
+  });
+
+  it('一番長い足は自分の直近の高値・安値を目標にする（上位足が無いので）', () => {
+    const up = scanStructuralRrAll(
+      [{ tf: '4h', structure: { trend: 'up', swingHigh: 153.0, swingLow: 149.0, currentRate: 150.0 } }],
+      'USD_JPY',
+      0.1,
+    );
+    expect(up).toHaveLength(1);
+    expect(up[0]).toMatchObject({ tf: '4h', direction: 'long', target: 153.0 });
+    const down = scanStructuralRrAll(
+      [{ tf: '4h', structure: { trend: 'down', swingHigh: 151.0, swingLow: 147.5, currentRate: 150.0 } }],
+      'USD_JPY',
+      0.1,
+    );
+    expect(down[0]).toMatchObject({ direction: 'short', target: 147.5 });
+    // 現在値がすでに直近の高値より上（目標が後ろ）なら RR は出ない
+    expect(
+      scanStructuralRrAll([{ tf: '4h', structure: { trend: 'up', swingHigh: 149.8, swingLow: 149.0, currentRate: 150.0 } }], 'USD_JPY', 0.1),
+    ).toEqual([]);
   });
 });
 
