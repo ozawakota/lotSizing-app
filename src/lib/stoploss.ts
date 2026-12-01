@@ -271,6 +271,18 @@ export function higherStopLevels(
   );
 }
 
+/**
+ * RR の利確目標の候補にするスイング。ふだんは上位足のスイング。上位足が無い一番長い足（4時間足）は、
+ * 自分の足の直近の高値・安値（ロング=前回高値 / ショート=前回安値）を目標にする。
+ * （以前は一番長い足は目標が無く RR が出なかったため、RR好機ボードの4時間足が常に空だった）
+ */
+export function rrTargetSwings(
+  higher: { swingHigh: number; swingLow: number }[],
+  own: Pick<SlStructure, 'swingHigh' | 'swingLow'>,
+): { swingHigh: number; swingLow: number }[] {
+  return higher.length ? higher : [{ swingHigh: own.swingHigh, swingLow: own.swingLow }];
+}
+
 /** RR の方向はトレンドで決める（上昇=ロング / 下降=ショート / レンジ=対象外）。ページと通知で共通。 */
 export function trendToDirection(trend: SlStructure['trend']): SlDirection | null {
   return trend === 'up' ? 'long' : trend === 'down' ? 'short' : null;
@@ -328,7 +340,7 @@ export function assessRiskReward(
     const cands = higherSwings.map((h) => h.swingLow).filter((l) => l < entry);
     if (cands.length) target = Math.max(...cands);
   }
-  if (target == null) return null; // 上位TFに進行方向の目標が無い
+  if (target == null) return null; // 進行方向に目標が無い（現在値がすでにスイングの先）
 
   const rewardPips = round1(Math.max(Math.abs(target - entry) / pip - spreadPips, 0));
   const rr = round1(rewardPips / riskPips);
@@ -357,7 +369,7 @@ export interface RrScanResult extends RrSetup {
  * ＝RR好機通知はダウ理論の方向を渡す。null は対象外）、上位TFスイングを
  * 目標に RR を評価し、rr>=minRr を満たす setup を「TFごとに全件」返す。確率フィルタは使わない。
  * tfStructures は短い足→長い足の順で渡す（上位TF＝後方）。渡した順（短い足→長い足）で返す。
- * 最も長い足は上位TF（利確目標）が無いため setup にならず、目標の供給元としてだけ使われる。
+ * 最も長い足は上位TF が無いので、自分の足の直近の高値・安値を目標にする（rrTargetSwings）。
  * spreadPips を渡すとスプレッド込みの実質 RR で判定する（assessRiskReward 参照）。
  * 各要素に candles があれば、損切りは構造的損切り（computeStructuralStop）で決める（無ければ旧方式）。
  */
@@ -372,7 +384,10 @@ export function scanStructuralRrAll(
     const direction = given !== undefined ? given : trendToDirection(structure.trend);
     if (!direction) return; // レンジは方向なし＝対象外
     const higher = tfStructures.slice(i + 1);
-    const higherSwings = higher.map((h) => ({ swingHigh: h.structure.swingHigh, swingLow: h.structure.swingLow }));
+    const higherSwings = rrTargetSwings(
+      higher.map((h) => ({ swingHigh: h.structure.swingHigh, swingLow: h.structure.swingLow })),
+      structure,
+    );
     const stop = candles
       ? computeStructuralStop(candles, direction, structure.currentRate, {
           instrument,
