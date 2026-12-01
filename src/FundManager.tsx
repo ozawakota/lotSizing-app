@@ -226,13 +226,16 @@ function NumberField({
 }
 
 // シミュレーション入力。タブ切り替えで失わないよう親で保持する。
+// シミュレーションの起点（current=記録タブの現在の残高 / initial=初期残高）
+type SimBase = 'current' | 'initial';
 interface SimInputs {
+  base: SimBase;
   winRatePct: number;
   tradesPerMonth: number;
   rewardRatio: number;
   targetBalance: number;
 }
-const DEFAULT_SIM_INPUTS: SimInputs = { winRatePct: 50, tradesPerMonth: 20, rewardRatio: 3, targetBalance: 1_000_000 };
+const DEFAULT_SIM_INPUTS: SimInputs = { base: 'current', winRatePct: 50, tradesPerMonth: 20, rewardRatio: 3, targetBalance: 1_000_000 };
 
 // シミュレーション入力はページ移動・再読み込みでも失わないよう localStorage に保持する。
 const SIM_INPUTS_KEY = 'fund_sim_inputs';
@@ -241,6 +244,7 @@ const loadSimInputs = (): SimInputs => {
   try {
     const p = JSON.parse(localStorage.getItem(SIM_INPUTS_KEY) ?? '{}') as Partial<SimInputs>;
     return {
+      base: p.base === 'initial' ? 'initial' : 'current',
       winRatePct: Number(p.winRatePct ?? DEFAULT_SIM_INPUTS.winRatePct),
       tradesPerMonth: Number(p.tradesPerMonth ?? DEFAULT_SIM_INPUTS.tradesPerMonth),
       rewardRatio: Number(p.rewardRatio ?? DEFAULT_SIM_INPUTS.rewardRatio),
@@ -255,24 +259,27 @@ const loadSimRisk = (): number => {
   return RISK_PERCENTS.includes(n) ? n : 2;
 };
 
-// 資金推移シミュレーションタブ。起点=記録タブの初期残高を流用。入力値は親が保持（制御コンポーネント）。
+// 資金推移シミュレーションタブ。起点は記録タブの「現在の残高」（既定）か「初期残高」を選ぶ。入力値は親が保持（制御コンポーネント）。
 function SimulationTab({
-  startingBalance,
+  initialBalance,
+  currentBalance,
   currency,
   inputs,
   onChange,
   selectedRisk,
   onSelectRisk,
 }: {
-  startingBalance: number;
+  initialBalance: number; // 記録タブの初期残高
+  currentBalance: number; // 記録タブの現在の残高（初期残高＋入出金＋損益）
   currency: string;
   inputs: SimInputs;
   onChange: (next: SimInputs) => void;
   selectedRisk: number;
   onSelectRisk: (r: number) => void;
 }) {
-  const { winRatePct, tradesPerMonth, rewardRatio, targetBalance } = inputs;
+  const { base, winRatePct, tradesPerMonth, rewardRatio, targetBalance } = inputs;
   const setField = (patch: Partial<SimInputs>) => onChange({ ...inputs, ...patch });
+  const startingBalance = base === 'current' ? currentBalance : initialBalance;
 
   const simParams = useMemo(
     () => ({
@@ -315,9 +322,37 @@ function SimulationTab({
             <NumberField min={1} value={targetBalance} onChange={(n) => setField({ targetBalance: n })} className={inputCls} />
           </label>
         </div>
-        <p className="text-[11px] text-gray-500">
-          起点資金（記録タブの初期残高）: <span className="font-bold text-gray-700">{yen(startingBalance)} {currency}</span>
-        </p>
+        {/* 起点資金: 現在の残高（既定）か初期残高から */}
+        <div>
+          <p className="text-xs text-gray-600 mb-1">起点資金</p>
+          <div role="radiogroup" aria-label="起点資金" className="grid grid-cols-2 gap-1.5">
+            {(
+              [
+                ['current', '現在の残高', currentBalance],
+                ['initial', '初期残高', initialBalance],
+              ] as const
+            ).map(([key, label, value]) => {
+              const on = base === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  onClick={() => setField({ base: key })}
+                  className={`rounded-lg border-2 text-left ${on ? 'border-orange-500 bg-orange-50' : 'border-gray-200 bg-white'}`}
+                >
+                  <span className="block px-2 py-1">
+                    <span className={`block text-[11px] ${on ? 'font-bold text-orange-700' : 'text-gray-500'}`}>{label}</span>
+                    <span className={`block text-sm font-bold tabular-nums ${on ? 'text-gray-800' : 'text-gray-400'}`}>
+                      {yen(value)} {currency}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
         {/* リスク%（1トレードで賭ける割合）を選択 */}
         <div>
           <p className="text-xs text-gray-600 mb-1">1トレードのリスク（%）</p>
@@ -343,7 +378,9 @@ function SimulationTab({
       {!valid ? (
         <div className="bg-amber-50 border border-amber-200 rounded p-3 text-sm text-amber-700">
           {startingBalance <= 0
-            ? '記録タブの「初期残高」を設定すると資金推移を表示できます。'
+            ? base === 'current'
+              ? '現在の残高が 0 以下のため計算できません。記録タブで初期残高や入金を確認してください。'
+              : '記録タブの「初期残高」を設定すると資金推移を表示できます。'
             : '目標金額は起点資金より大きい値にしてください。'}
         </div>
       ) : (
@@ -581,6 +618,8 @@ export default function FundManager() {
     [trades, selectedTag],
   );
   const summary = useMemo(() => computeSummary(settings, viewTrades, cashflows), [settings, viewTrades, cashflows]);
+  // シミュレーションの起点にする現在の残高（タグの絞り込みに関係なく全記録）
+  const currentBalance = useMemo(() => computeSummary(settings, trades, cashflows).balance, [settings, trades, cashflows]);
   const tagAggs = useMemo(() => aggregateByTag(trades).sort((a, b) => b.count - a.count), [trades]);
   // 月利（その月の損益 ÷ 月初の残高）。月初の残高は全記録、損益はタグで絞り込んだ記録で求める。今月まで並べる。
   const currentMonth = useMemo(() => {
@@ -734,7 +773,8 @@ export default function FundManager() {
 
           {tab === 'sim' ? (
             <SimulationTab
-              startingBalance={settings.startingBalance}
+              initialBalance={settings.startingBalance}
+              currentBalance={currentBalance}
               currency={settings.currency}
               inputs={simInputs}
               onChange={setSimInputs}
