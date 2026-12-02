@@ -27,6 +27,7 @@ interface NewsPayload {
   signals: PairSignal[];
   items: { title: string; link: string; pubDate: string }[];
   calendar?: EconEvent[]; // 高重要度の経済指標（今日〜今週・対象8通貨）。旧キャッシュには無いため任意
+  calendarError?: string | null; // 経済指標を取れなかった理由（控えを表示中のときも入る）
   accuracy?: ForecastAccuracy | null; // 直近の的中率。旧キャッシュには無い
 }
 
@@ -719,6 +720,9 @@ const NewsSummary: FC = () => {
 
       {data && tab === 'calendar' && (
         <>
+          {data.calendarError && calendarByDay.length > 0 && (
+            <p className="rounded-lg bg-amber-50 px-3 py-1.5 text-[11px] text-amber-700">⚠ {data.calendarError}</p>
+          )}
           {calendarByDay.length > 0 ? (
             <div className="space-y-2">
               {calendarByDay.map((g) => (
@@ -734,6 +738,12 @@ const NewsSummary: FC = () => {
                   </ul>
                 </section>
               ))}
+            </div>
+          ) : data.calendarError ? (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-4 text-center text-xs text-amber-800">
+              <p className="font-semibold">経済指標を取得できませんでした</p>
+              <p className="mt-1 text-[11px]">{data.calendarError}</p>
+              <p className="mt-1 text-[11px]">1時間ほどで自動で取り直します。右上の更新ボタンでも読み直せます。</p>
             </div>
           ) : (
             <p className="rounded-xl bg-white py-6 text-center text-xs text-gray-500">今週の残りに高重要度の指標はありません。</p>

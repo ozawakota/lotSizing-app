@@ -57,6 +57,13 @@ describe('filterEconEvents', () => {
     expect(r.map((e) => `${e.country}:${e.title}`)).toEqual(['USD:CPI m/m', 'AUD:Employment Change']);
   });
 
+  it('控え（週の全件を new Date(0) で絞ったもの）を、読むときの日時で絞り直せる', () => {
+    const week = filterEconEvents(RAW, new Date(0));
+    expect(week.map((e) => e.title)).toEqual(['Old Speech', 'CPI m/m', 'Employment Change']);
+    // 翌日（JST 10/15）に読むと、10/14 の CPI も過ぎた分として落ちる
+    expect(filterEconEvents(week, new Date('2026-10-15T05:00:00Z')).map((e) => e.title)).toEqual(['Employment Change']);
+  });
+
   it('配列以外は空配列を返す', () => {
     expect(filterEconEvents(null, NOW)).toEqual([]);
     expect(filterEconEvents({ foo: 1 }, NOW)).toEqual([]);
