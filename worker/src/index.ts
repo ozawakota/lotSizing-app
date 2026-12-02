@@ -749,6 +749,9 @@ const SUMMARY_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const SIGNAL_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const RSS_FEEDS = ['https://www.fxstreet.com/rss/news', 'https://www.investing.com/rss/forex.rss'];
 const NEWS_UA = 'Mozilla/5.0 (compatible; lotsizing-news/1.0)';
+// 経済指標の取得元は独自の UA を断ることがあるため、一般的なブラウザの UA で読む。
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 // 経済指標カレンダー（ForexFactory 週次JSON・キー不要）。High重要度・対象8通貨を加味する。
 const ECON_CALENDAR_URL = 'https://nfs.faireconomy.media/ff_calendar_thisweek.json';
 
@@ -760,13 +763,66 @@ interface NewsPayload {
   accuracy: ForecastAccuracy | null; // 直近の的中率（記録が無ければ null）
   items: { title: string; link: string; pubDate: string }[];
   calendar: EconEvent[]; // 高重要度の経済指標（今日〜今週・対象8通貨）
+  calendarError?: string | null; // 経済指標を取れなかった理由（取れていれば null。手元の控えを出しているときも理由を載せる）
 }
 
-// 経済指標カレンダーを取得し、High重要度・対象通貨・今日以降に絞って返す。失敗時は空配列。
-const fetchEconCalendar = async (): Promise<EconEvent[]> => {
-  const res = await fetch(ECON_CALENDAR_URL, { headers: { 'User-Agent': NEWS_UA } });
-  if (!res.ok) throw new Error(`経済指標API HTTP ${res.status}`);
-  return filterEconEvents(await res.json(), new Date());
+// 経済指標カレンダー（ForexFactory の週次 JSON）。
+// - 取得元は短時間に何度も読むと断られる（429 や HTML の拒否ページ）ので、取れた週の分を KV（econ_calendar）に
+//   控えて 1時間は使い回す。取れなかったときは控えを使い（過ぎた分は毎回落とす）、ヘッダーの「システムの通知」に出す。
+// - 以前は失敗すると空配列のままニュースのキャッシュ（3時間）に入り、経済指標のタブが空になっていた。
+const KV_ECON = 'econ_calendar';
+const ECON_FRESH_MS = 60 * 60 * 1000; // 控えを使い回す時間
+const ECON_KEEP_MS = 8 * 24 * 60 * 60 * 1000; // 控えを使ってよい最長（週が替わったら古い控えは使わない）
+interface EconCache {
+  fetchedAt: number;
+  events: EconEvent[]; // その週の High・対象通貨の全件（過ぎた分も含む。読むときに今日以降へ絞る）
+}
+
+const fetchEconCalendarRaw = async (): Promise<EconEvent[]> => {
+  const res = await fetch(ECON_CALENDAR_URL, {
+    headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json,text/plain,*/*' },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}${res.status === 429 ? '（取得回数の制限）' : ''}`);
+  const text = await res.text();
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error('JSON ではない応答（取得元に断られた可能性）');
+  }
+  if (!Array.isArray(raw)) throw new Error('想定外の形式の応答');
+  return filterEconEvents(raw, new Date(0)); // 週の全件（High・対象通貨）
+};
+
+// 経済指標（今日以降）と、取れなかったときの理由を返す。force=true なら控えが新しくても取り直す。
+const getEconCalendar = async (env: Env, force = false): Promise<{ events: EconEvent[]; error: string | null }> => {
+  const now = Date.now();
+  let cache: EconCache | null = null;
+  try {
+    const raw = await env.STRENGTH_KV.get(KV_ECON);
+    cache = raw ? (JSON.parse(raw) as EconCache) : null;
+  } catch {
+    cache = null;
+  }
+  const usable = cache && now - cache.fetchedAt < ECON_KEEP_MS ? cache : null;
+  if (usable && !force && now - usable.fetchedAt < ECON_FRESH_MS) {
+    return { events: filterEconEvents(usable.events, new Date(now)), error: null };
+  }
+  try {
+    const events = await fetchEconCalendarRaw();
+    await env.STRENGTH_KV.put(KV_ECON, JSON.stringify({ fetchedAt: now, events } satisfies EconCache));
+    await resolveIssues(env, ['data_fetch'], (i) => i.detail.startsWith('[経済指標]'));
+    return { events: filterEconEvents(events, new Date(now)), error: null };
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    console.error('経済指標の取得失敗:', reason);
+    await reportIssue(env, 'data_fetch', `[経済指標] ForexFactory から取得できません: ${reason}`);
+    if (usable) {
+      const ago = Math.round((now - usable.fetchedAt) / 60_000);
+      return { events: filterEconEvents(usable.events, new Date(now)), error: `最新の取得に失敗（${reason}）。${ago}分前の控えを表示中` };
+    }
+    return { events: [], error: `取得に失敗しました（${reason}）` };
+  }
 };
 
 // RSS を主→予備の順に取得。最初に項目が取れたフィードを採用。
@@ -959,11 +1015,8 @@ const buildNews = async (env: Env): Promise<NewsPayload> => {
   const series = intradayRaw ? (JSON.parse(intradayRaw) as RateSeries) : null;
   const trends = SIGNAL_PAIRS.map((p) => computeRecentTrend(series, p));
 
-  // 経済指標カレンダー（高重要度・今週）。取得失敗は非致命的（空配列）＝要約/シグナルは従来どおり。
-  const calendar = await fetchEconCalendar().catch((e) => {
-    console.error('/news 経済指標取得失敗:', e);
-    return [] as EconEvent[];
-  });
+  // 経済指標カレンダー（高重要度・今週）。取得失敗は非致命的（控え or 空配列）＝要約/シグナルは従来どおり。
+  const { events: calendar, error: calendarError } = await getEconCalendar(env);
   const econNote = formatEconDigest(calendar);
   // 五十日・月末・季節性・指標前後などのアノマリー（経験則）。要約とシグナルの両方に加味する。
   const anomalies = detectAnomalies(new Date(), calendar);
@@ -1007,6 +1060,7 @@ const buildNews = async (env: Env): Promise<NewsPayload> => {
     accuracy: stats.final.n + stats.news.n + stats.price.n > 0 || history.length > 0 ? { ...stats, weights } : null,
     items: items.map((it) => ({ title: it.title, link: it.link, pubDate: it.pubDate })),
     calendar,
+    calendarError,
   };
   await env.STRENGTH_KV.put(KV_NEWS, JSON.stringify(payload));
   return payload;
@@ -1018,7 +1072,16 @@ const handleNews = async (env: Env): Promise<Response> => {
   if (cached) {
     try {
       const p = JSON.parse(cached) as NewsPayload;
-      if (Date.now() - p.generatedAt < NEWS_TTL_MS) return new Response(cached, { headers: CORS_HEADERS });
+      if (Date.now() - p.generatedAt < NEWS_TTL_MS) {
+        // ニュースは3時間使い回すが、経済指標は控え（1時間ごとに取り直し）から毎回付け直す。
+        // 取れなかった回のキャッシュでも、取れ次第タブに出る。過ぎた日の分も落ちる。
+        const econ = await getEconCalendar(env);
+        if (econ.events.length || !p.calendar?.length) {
+          p.calendar = econ.events;
+          p.calendarError = econ.error;
+        }
+        return new Response(JSON.stringify(p), { headers: CORS_HEADERS });
+      }
     } catch {
       // 壊れていれば作り直す
     }
