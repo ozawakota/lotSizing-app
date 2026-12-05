@@ -84,7 +84,11 @@ export default function TradeCalendar({
           const day = Number(date.slice(8));
           const selected = date === selectedDate;
           const isToday = date === todayStr;
-          const bg = p == null ? 'bg-gray-50' : p > 0 ? 'bg-green-50' : p < 0 ? 'bg-red-50' : 'bg-gray-50';
+          // 列は日曜始まり（i % 7: 0=日・6=土）。記録が無い土日は背景色で平日と分ける（損益の色が優先）。
+          const dow = i % 7;
+          const offBg = dow === 0 ? 'bg-pink-100/60' : dow === 6 ? 'bg-sky-100/70' : 'bg-gray-50';
+          const bg = p == null || p === 0 ? offBg : p > 0 ? 'bg-green-50' : 'bg-red-50';
+          const dayColor = dow === 0 ? 'text-pink-600' : dow === 6 ? 'text-sky-600' : 'text-gray-500';
           const ring = selected ? 'ring-2 ring-orange-400' : 'border border-transparent';
           return (
             <button
@@ -98,7 +102,7 @@ export default function TradeCalendar({
                   {day}
                 </span>
               ) : (
-                <span className="text-[10px] text-gray-500">{day}</span>
+                <span className={`text-[10px] ${dayColor}`}>{day}</span>
               )}
               {p != null && (
                 <span className={`text-[10px] font-bold ${p >= 0 ? 'text-green-600' : 'text-red-600'}`}>
