@@ -133,6 +133,53 @@ const handleDiscordTest = async (env: Env): Promise<Response> => {
   return result === 'sent' ? json({ ok: true, chart: !!chart }) : json({ ok: false, error: `Discord への送信に失敗: ${result}` }, 502);
 };
 
+// POST /discord-test?kind=rolerev: ローリバのタッチ通知を本番と同じ形（紫・TF分析へのリンク・ライン＋帯のチャート）で1件送る。
+// タッチしていなくても、いまのブレイク済みのラインで作る（タイトルに【テスト】）。5分に1回まで（通常のテストと共通）。
+const handleRoleRevTest = async (env: Env): Promise<Response> => {
+  if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) {
+    return json({ ok: false, error: 'DISCORD_WEBHOOK_URL が未設定か、Discord の Webhook の URL ではありません' }, 412);
+  }
+  const now = Date.now();
+  const last = Number((await getMeta(env, 'discord_test_at')) ?? '0');
+  if (now - last < DISCORD_TEST_INTERVAL_MS) {
+    return json({ ok: false, error: `テスト送信は5分に1回までです（あと${Math.ceil((DISCORD_TEST_INTERVAL_MS - (now - last)) / 1000)}秒）` }, 429);
+  }
+  await setMeta(env, 'discord_test_at', String(now));
+  // ブレイク済みのラインがある最初のペア・時間足を探す（足の取得は最大 4ペア×2足）
+  for (const inst of RV_INSTRUMENTS) {
+    const symbol = SL_YAHOO_SYMBOL[inst];
+    if (!symbol) continue;
+    for (const tf of RV_TFS) {
+      try {
+        const { candles, currentRate } = await fetchCandles(symbol, SL_YAHOO_INTERVAL[tf]);
+        const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst });
+        if (!isAlertableLine(rr)) continue;
+        const line: RvLine = { rr, tol: lineTolerance(averageRange(candles.slice(-80)), pipSize(inst)) };
+        const digits = RV_DIGITS[inst] ?? 5;
+        const disp = RR_DISPLAY[inst] ?? inst;
+        const { title, body } = formatRoleReversalAlert({ pair: disp, tfLabel: RR_TF_LABEL[tf], rr, price: currentRate, digits });
+        let png: Uint8Array | undefined;
+        try {
+          png = await encodePng(renderChart({ candles: candles.slice(-60), level: rr.level, tol: line.tol, price: currentRate }), deflateZlib);
+        } catch (e) {
+          console.error('ローリバのテスト: チャート画像の作成失敗:', e);
+        }
+        const result = await sendDiscord(
+          env,
+          { pair: `RV:${disp}`, title: `【テスト】${title}`, body: `${body}\n（テスト送信: 実際にはタッチしていなくても、いまのラインで作っています）`, ts: now },
+          png,
+        );
+        return result === 'sent'
+          ? json({ ok: true, chart: !!png, pair: disp, tf })
+          : json({ ok: false, error: `Discord への送信に失敗: ${result}` }, 502);
+      } catch (e) {
+        console.error(`ローリバのテスト: ${inst} ${tf} 失敗:`, e);
+      }
+    }
+  }
+  return json({ ok: false, error: 'いまはブレイク済みのローリバのラインが見つかりませんでした（時間をおいて再実行してください）' }, 404);
+};
+
 const testChart = async (): Promise<{ png: Uint8Array; note: string } | null> => {
   try {
     const inst = 'USD_JPY';
@@ -848,7 +895,9 @@ export default {
     if (req.method === 'POST' && pathname === '/subscribe') return handleSubscribe(req, env);
     if (req.method === 'POST' && pathname === '/unsubscribe') return handleUnsubscribe(req, env);
     if (req.method === 'POST' && pathname === '/rr-pref') return handleRrPref(req, env);
-    if (req.method === 'POST' && pathname === '/discord-test') return handleDiscordTest(env);
+    if (req.method === 'POST' && pathname === '/discord-test') {
+      return new URL(req.url).searchParams.get('kind') === 'rolerev' ? handleRoleRevTest(env) : handleDiscordTest(env);
+    }
     if (req.method === 'GET' && pathname === '/recent') return handleRecent(env);
     if (req.method === 'GET' && pathname === '/alerts') return handleAlerts(env, new URL(req.url));
     if (req.method === 'GET' && pathname === '/vapidPublicKey') {

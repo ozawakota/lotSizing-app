@@ -2,9 +2,17 @@ name: discord-test
 
 # Discord へのアラート通知のテスト送信（手動実行のみ: Actions → discord-test → Run workflow）。
 # Alert Worker（lotsizing-alert）の POST /discord-test を呼び、Worker が secret の DISCORD_WEBHOOK_URL へ
-# 決まった文面のテスト通知を1件送る。Webhook の URL は Worker の中だけにあり、ここでは扱わない。
+# テスト通知を1件送る。Webhook の URL は Worker の中だけにあり、ここでは扱わない。
+#   kind=basic   … 通常のテスト（USD/JPY 1時間足のチャートつき）
+#   kind=rolerev … ローリバのタッチ通知と同じ形（紫・TF分析へのリンク・ライン＋帯のチャート）
 on:
   workflow_dispatch:
+    inputs:
+      kind:
+        description: テストの種類
+        type: choice
+        options: [basic, rolerev]
+        default: basic
 
 permissions:
   contents: read
@@ -18,9 +26,12 @@ jobs:
         with:
           node-version: 22
       - name: Send test notification via Alert Worker
+        env:
+          KIND: ${{ inputs.kind }}
         run: |
           node -e '
-            fetch("https://lotsizing-alert.ozawa19890413.workers.dev/discord-test", { method: "POST" })
+            const kind = process.env.KIND === "rolerev" ? "?kind=rolerev" : "";
+            fetch("https://lotsizing-alert.ozawa19890413.workers.dev/discord-test" + kind, { method: "POST" })
               .then(async (r) => {
                 console.log("HTTP", r.status, await r.text());
                 if (!r.ok) process.exit(1);
