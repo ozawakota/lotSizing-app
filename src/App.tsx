@@ -47,6 +47,17 @@ const loadView = (): AppView => {
   return v && v in VIEW_TITLES ? (v as AppView) : 'calculator';
 };
 
+// ?pair=USD_JPY（Discord のアラートのリンクなど）で開いたら、TF分析のペアにする。読んだら URL から消す。
+const loadPairFromUrl = (): string | undefined => {
+  const params = new URLSearchParams(window.location.search);
+  const pair = params.get('pair');
+  if (pair === null) return undefined;
+  params.delete('pair');
+  const q = params.toString();
+  window.history.replaceState(null, '', `${window.location.pathname}${q ? `?${q}` : ''}${window.location.hash}`);
+  return /^[A-Z]{3}_[A-Z]{3}$/.test(pair) ? pair : undefined;
+};
+
 setOptions({
   locale: localeJa,
   theme: 'ios',
@@ -92,7 +103,7 @@ const caretPositionForDigitIndex = (formatted: string, digitCount: number): numb
 const App: FC = () => {
   // 表示中のページ（ロット計算 / 取引量・センチメント）とハンバーガーメニューの開閉。
   const [view, setView] = useState<AppView>(loadView); // リロードでも保持
-  const [tfInstrument, setTfInstrument] = useState<string | undefined>(); // 取引量ページの逆張り候補から TF分析へ渡すペア
+  const [tfInstrument, setTfInstrument] = useState<string | undefined>(loadPairFromUrl); // TF分析へ渡すペア（取引量ページの逆張り候補・?pair=）
   const validCurrencies: CurrencyCode[] = ['JPY', 'USD', 'EUR', 'GBP', 'AUD', 'NZD', 'CAD', 'CHF', 'XAU'];
   const [currency, setCurrency] = useState<CurrencyCode>(() => {
     const saved = localStorage.getItem('currency') as CurrencyCode | null;

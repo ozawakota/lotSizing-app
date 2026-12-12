@@ -30,6 +30,22 @@ export const alertKind = (pair: string): keyof typeof COLOR =>
 
 const KIND_LABEL = { price: '相場の急変', rr: 'RR好機', system: 'システム', test: 'テスト送信', rolerev: 'ローリバ' } as const;
 
+/** alerts.pair から通貨ペア（例 "RR:XAU/USD" → "XAU_USD"）。ペアでなければ null */
+export const alertInstrument = (pair: string): string | null => {
+  const m = /^(?:RR:|RV:)?([A-Z]{3})\/([A-Z]{3})$/.exec(pair);
+  return m ? `${m[1]}_${m[2]}` : null;
+};
+
+/** タイトルのリンク先: ペアのアラートはそのペアの TF分析ページ（?view=mtf&pair=…）、それ以外はアプリのトップ */
+export const alertLink = (appUrl: string, pair: string): string => {
+  const inst = alertInstrument(pair);
+  if (!inst) return appUrl;
+  const u = new URL(appUrl);
+  u.searchParams.set('view', 'mtf');
+  u.searchParams.set('pair', inst);
+  return u.toString();
+};
+
 /** Discord の Webhook の URL か（https の discord.com / discordapp.com の /api/webhooks/ だけ通す） */
 export const isDiscordWebhookUrl = (url: string | undefined | null): url is string => {
   if (!url) return false;
@@ -56,7 +72,7 @@ export const discordPayload = (a: DiscordAlert, appUrl?: string, imageName?: str
         title: a.title.slice(0, 256),
         description: a.body.slice(0, 4000),
         color: COLOR[kind],
-        ...(appUrl ? { url: appUrl } : {}),
+        ...(appUrl ? { url: alertLink(appUrl, a.pair) } : {}),
         ...(imageName ? { image: { url: `attachment://${imageName}` } } : {}),
         footer: { text: KIND_LABEL[kind] },
         timestamp: new Date(a.ts).toISOString(),
