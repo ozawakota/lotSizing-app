@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { alertKind, discordPayload, isDiscordWebhookUrl } from '../discord';
+import { alertInstrument, alertKind, alertLink, discordPayload, isDiscordWebhookUrl } from '../discord';
 
 describe('alertKind', () => {
   it('pair から種類を決める', () => {
@@ -8,6 +8,19 @@ describe('alertKind', () => {
     expect(alertKind('system')).toBe('system');
     expect(alertKind('test')).toBe('test');
     expect(alertKind('RV:USD/JPY')).toBe('rolerev');
+  });
+});
+
+describe('alertInstrument / alertLink', () => {
+  it('ペアのアラートはそのペアの TF分析ページへ、それ以外はトップへ', () => {
+    expect(alertInstrument('GBP/JPY')).toBe('GBP_JPY');
+    expect(alertInstrument('RR:XAU/USD')).toBe('XAU_USD');
+    expect(alertInstrument('RV:USD/JPY')).toBe('USD_JPY');
+    expect(alertInstrument('system')).toBeNull();
+    expect(alertInstrument('test')).toBeNull();
+    const app = 'https://ozawakota.github.io/lotSizing-app/';
+    expect(alertLink(app, 'RR:EUR/USD')).toBe('https://ozawakota.github.io/lotSizing-app/?view=mtf&pair=EUR_USD');
+    expect(alertLink(app, 'system')).toBe(app);
   });
 });
 
@@ -31,7 +44,7 @@ describe('discordPayload', () => {
       title: 'XAU/USD RR好機 1:3.1',
       description: '1時間足 ロング',
       color: 0x2563eb,
-      url: 'https://app.example/',
+      url: 'https://app.example/?view=mtf&pair=XAU_USD',
       footer: { text: 'RR好機' },
       timestamp: '2026-12-12T03:00:00.000Z',
     });
