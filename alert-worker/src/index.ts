@@ -11,6 +11,7 @@
 //     GET  /alerts?limit=30 … アプリ内「最近のアラート」履歴（新しい順）
 //     GET  /vapidPublicKey … VAPID 公開鍵（任意・デバッグ用）
 // - Discord: secret の DISCORD_WEBHOOK_URL があれば、記録したアラート（相場の急変・RR好機・不調）を Discord にも送る。
+//   ロールリバーサル（ローリバ）のラインへのタッチは Discord にだけ送る（runRoleRevDetection）。
 //
 // Web Push はペイロード暗号化(RFC8291)を避け、空ボディ＋VAPID署名のみで送信する。
 // SW は push 受信をトリガに /recent を取得し、tag=ペア で重複を排除して通知表示する。
@@ -25,12 +26,15 @@ import {
 } from '../../src/lib/alert';
 import {
   computeStructure,
+  pipSize,
   scanStructuralRrAll,
+  scoreRoleReversal,
   typicalSpreadPips,
   RR_MIN, // 1:2.5 以上（TF分析ページと共通の基準）
   YAHOO_SYMBOL as SL_YAHOO_SYMBOL,
   YAHOO_INTERVAL as SL_YAHOO_INTERVAL,
   type Candle,
+  type RoleReversal,
   type RrSetup,
   type SlDirection,
   type SlStructure,
@@ -44,6 +48,10 @@ import { instrumentToFlowPair, retailBias, type FlowSnapshot, type PairFlow, typ
 import { computeVolumeIndicators, RVOL_LABEL, VOLUME_SOURCES } from '../../src/lib/volume';
 // Discord の Webhook へのアラート通知（中身の組み立てはフロントのテストと共有）。
 import { discordPayload, isDiscordWebhookUrl } from '../../src/lib/discord';
+// ロールリバーサルのラインへのタッチ判定・通知文（フロントのテストと共有）。
+import { averageRange, formatRoleReversalAlert, isAlertableLine, lineTolerance, touchesLine } from '../../src/lib/roleReversalAlert';
+// 通知に添えるチャート画像（PNG を自前で描く。外部の画像サービスは使わない）。
+import { encodePng, renderChart } from '../../src/lib/chartPng';
 
 interface Env {
   DB: D1Database;
@@ -64,14 +72,24 @@ const recordAlert = async (env: Env, pair: string, title: string, body: string, 
 };
 
 // 結果: 'sent' / 'unset'（secret 未設定・URL が Discord の Webhook ではない）/ 'HTTP 404' などの失敗理由
-const sendDiscord = async (env: Env, a: { pair: string; title: string; body: string; ts: number }): Promise<string> => {
+// png を渡すと chart.png として添付し、埋め込みの画像に出す（multipart/form-data）。
+const sendDiscord = async (
+  env: Env,
+  a: { pair: string; title: string; body: string; ts: number },
+  png?: Uint8Array,
+): Promise<string> => {
   if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) return 'unset';
   try {
-    const res = await fetch(env.DISCORD_WEBHOOK_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(discordPayload(a, APP_URL)),
-    });
+    let init: RequestInit;
+    if (png) {
+      const form = new FormData();
+      form.append('payload_json', JSON.stringify(discordPayload(a, APP_URL, 'chart.png')));
+      form.append('files[0]', new Blob([png], { type: 'image/png' }), 'chart.png');
+      init = { method: 'POST', body: form };
+    } else {
+      init = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(discordPayload(a, APP_URL)) };
+    }
+    const res = await fetch(env.DISCORD_WEBHOOK_URL, init);
     if (res.ok) return 'sent';
     console.error(`Discord 通知失敗: HTTP ${res.status}`); // URL はログに出さない
     return `HTTP ${res.status}`;
@@ -250,8 +268,8 @@ const runDetection = async (env: Env): Promise<void> => {
 //   建玉が取れないときは従来どおり通知する（フィルタは補助なので通知を止めない）。
 // ---------------------------------------------------------------------------
 const RR_INSTRUMENTS = ['XAU_USD', 'USD_JPY', 'EUR_USD', 'GBP_USD'];
-// 構造を取る足（短い→長い）。4h は利確目標（上位TFスイング）の供給元としてだけ使う:
-// それより上の足を見ていないため 4h 自体の setup は成立せず、通知対象は 15m/30m/1h。
+// 構造を取る足（短い→長い）。15m〜1h の利確目標は上位足のスイング、一番長い 4h は自分の直近の高値・安値
+// （rrTargetSwings）。通知対象は 15m/30m/1h/4h。
 const RR_TFS: SlTimeframe[] = ['15m', '30m', '1h', '4h'];
 const RR_SCAN_INTERVAL_MS = 15 * 60 * 1000; // 走査間隔（毎分 scheduled の中でゲート）
 const RR_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 同「ペア＋TF＋方向」の再通知休止
@@ -264,10 +282,14 @@ const RR_VOLUME_SYMBOL: Record<string, { symbol: string; invert: boolean }> = Ob
 );
 
 // Yahoo chart から OHLC ロウソク足＋現在値を取得（キーレス）。
-const fetchCandles = async (symbol: string, interval: string): Promise<{ candles: Candle[]; currentRate: number }> => {
+const fetchCandles = async (
+  symbol: string,
+  interval: string,
+  range = '1mo',
+): Promise<{ candles: Candle[]; currentRate: number }> => {
   const url =
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}` +
-    `?interval=${encodeURIComponent(interval)}&range=1mo`;
+    `?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}`;
   const res = await fetch(url, { headers: { 'User-Agent': UA } });
   if (!res.ok) throw new Error(`Yahoo HTTP ${res.status} (${symbol})`);
   const r = (
@@ -275,12 +297,15 @@ const fetchCandles = async (symbol: string, interval: string): Promise<{ candles
       chart?: {
         result?: {
           meta?: { regularMarketPrice?: number };
-          indicators?: { quote?: { high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[] }[] };
+          indicators?: {
+            quote?: { open?: (number | null)[]; high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[] }[];
+          };
         }[];
       };
     }
   ).chart?.result?.[0];
   const q = r?.indicators?.quote?.[0];
+  const opens = q?.open ?? [];
   const highs = q?.high ?? [];
   const lows = q?.low ?? [];
   const closes = q?.close ?? [];
@@ -289,7 +314,10 @@ const fetchCandles = async (symbol: string, interval: string): Promise<{ candles
     const h = highs[i];
     const l = lows[i];
     const c = closes[i];
-    if (typeof h === 'number' && typeof l === 'number' && typeof c === 'number') candles.push({ high: h, low: l, close: c });
+    const o = opens[i];
+    if (typeof h === 'number' && typeof l === 'number' && typeof c === 'number') {
+      candles.push(typeof o === 'number' ? { open: o, high: h, low: l, close: c } : { high: h, low: l, close: c });
+    }
   }
   const currentRate = Number(r?.meta?.regularMarketPrice);
   if (candles.length === 0 || !Number.isFinite(currentRate)) throw new Error(`Yahoo: 足不足 (${symbol})`);
@@ -348,11 +376,12 @@ const pageRrFor = async (env: Env, inst: string, now: number): Promise<PageRr | 
   }
 };
 
-const runRrDetection = async (env: Env): Promise<void> => {
+// 走査したら true（同じ回にローリバの走査を重ねず、1回あたりの外部リクエスト数の上限 50 に収めるため）。
+const runRrDetection = async (env: Env): Promise<boolean> => {
   const now = Date.now();
   // 15分ゲート（毎分 scheduled されても走査は15分に1回）。
   const last = Number((await getMeta(env, 'rr_last_run')) ?? '0');
-  if (now - last < RR_SCAN_INTERVAL_MS) return;
+  if (now - last < RR_SCAN_INTERVAL_MS) return false;
   await setMeta(env, 'rr_last_run', String(now));
 
   let anyTriggered = false;
@@ -434,6 +463,109 @@ const runRrDetection = async (env: Env): Promise<void> => {
     }
   }
   if (anyTriggered) await sendPushToAll(env, true); // RR有効の購読のみへ
+  return true;
+};
+
+// ---------------------------------------------------------------------------
+// ロールリバーサル（ローリバ）のラインへのタッチ → Discord にだけ通知（アプリの履歴・Web Push には出さない）。
+// - ラインは TF分析と同じ scoreRoleReversal で、1時間足・4時間足のブレイク済みのライン（state が none 以外）。
+//   足の取得を減らすため、ラインは 30分ごとに求め直して meta に控える。
+// - 5分ごとに 5分足の直近2本（形成中を含む）を見て、高値〜安値がライン ± 許容幅に掛かったら通知。
+// - 同じペア・時間足・ラインは 4時間に1回まで。Discord が未設定なら何もしない（足も取らない）。
+// - その時間足の直近60本のチャート画像（ライン・許容幅・現在値つき）を添えて送る（chartPng.ts）。
+// ---------------------------------------------------------------------------
+const RV_INSTRUMENTS = RR_INSTRUMENTS; // XAU/USD・USD/JPY・EUR/USD・GBP/USD
+const RV_TFS: SlTimeframe[] = ['1h', '4h'];
+const RV_SCAN_INTERVAL_MS = 5 * 60 * 1000;
+const RV_LINES_TTL_MS = 30 * 60 * 1000;
+const RV_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+const RV_DIGITS: Record<string, number> = { XAU_USD: 2, USD_JPY: 3, EUR_USD: 5, GBP_USD: 5 };
+interface RvLine {
+  rr: RoleReversal;
+  tol: number; // タッチとみなす許容幅（価格）
+}
+
+const loadRvLines = async (env: Env, now: number): Promise<Record<string, RvLine>> => {
+  const cached = await getMeta(env, 'rv_lines');
+  if (cached) {
+    try {
+      const c = JSON.parse(cached) as { at: number; lines: Record<string, RvLine> };
+      if (now - c.at < RV_LINES_TTL_MS) return c.lines;
+    } catch {
+      // 壊れていれば求め直す
+    }
+  }
+  const lines: Record<string, RvLine> = {};
+  for (const inst of RV_INSTRUMENTS) {
+    const symbol = SL_YAHOO_SYMBOL[inst];
+    if (!symbol) continue;
+    for (const tf of RV_TFS) {
+      try {
+        const { candles, currentRate } = await fetchCandles(symbol, SL_YAHOO_INTERVAL[tf]);
+        const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst });
+        if (isAlertableLine(rr)) {
+          lines[`${inst}:${tf}`] = { rr, tol: lineTolerance(averageRange(candles.slice(-80)), pipSize(inst)) };
+        }
+      } catch (e) {
+        console.error(`ローリバ: ${inst} ${tf} のライン算出失敗:`, e);
+      }
+    }
+  }
+  await setMeta(env, 'rv_lines', JSON.stringify({ at: now, lines }));
+  return lines;
+};
+
+// タッチした時間足の直近60本のチャート（ライン・許容幅・現在値つき）。描けなければ null（文字だけで送る）。
+const deflateZlib = async (data: Uint8Array): Promise<Uint8Array> =>
+  new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+const roleRevChart = async (symbol: string, tf: SlTimeframe, line: RvLine, price: number): Promise<Uint8Array | null> => {
+  try {
+    const { candles } = await fetchCandles(symbol, SL_YAHOO_INTERVAL[tf]);
+    const img = renderChart({ candles: candles.slice(-60), level: line.rr.level, tol: line.tol, price });
+    return await encodePng(img, deflateZlib);
+  } catch (e) {
+    console.error('ローリバ: チャート画像の作成失敗（文字だけで送る）:', e);
+    return null;
+  }
+};
+
+const runRoleRevDetection = async (env: Env): Promise<void> => {
+  if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) return;
+  const now = Date.now();
+  const last = Number((await getMeta(env, 'rv_last_run')) ?? '0');
+  if (now - last < RV_SCAN_INTERVAL_MS) return;
+  await setMeta(env, 'rv_last_run', String(now));
+
+  const lines = await loadRvLines(env, now);
+  for (const inst of RV_INSTRUMENTS) {
+    const targets = RV_TFS.map((tf) => ({ tf, line: lines[`${inst}:${tf}`] })).filter((t) => t.line);
+    if (!targets.length) continue;
+    const symbol = SL_YAHOO_SYMBOL[inst];
+    if (!symbol) continue;
+    try {
+      const { candles, currentRate } = await fetchCandles(symbol, '5m', '1d');
+      const recent = candles.slice(-2); // 直前の確定足と形成中の足（5分ごとの走査の間をカバー）
+      const digits = RV_DIGITS[inst] ?? 5;
+      for (const { tf, line } of targets) {
+        if (!touchesLine(recent, line!.rr.level, line!.tol)) continue;
+        const cdKey = `rv_cd:${inst}:${tf}:${line!.rr.level.toFixed(digits)}`;
+        if (now < Number((await getMeta(env, cdKey)) ?? '0')) continue;
+        const disp = RR_DISPLAY[inst] ?? inst;
+        const { title, body } = formatRoleReversalAlert({
+          pair: disp,
+          tfLabel: RR_TF_LABEL[tf],
+          rr: line!.rr as Parameters<typeof formatRoleReversalAlert>[0]['rr'],
+          price: currentRate,
+          digits,
+        });
+        const png = await roleRevChart(symbol, tf, line!, currentRate);
+        const result = await sendDiscord(env, { pair: `RV:${disp}`, title, body, ts: now }, png ?? undefined);
+        if (result === 'sent') await setMeta(env, cdKey, String(now + RV_COOLDOWN_MS));
+      }
+    } catch (e) {
+      console.error(`ローリバ検知 失敗 ${inst}:`, e);
+    }
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -645,10 +777,19 @@ export default {
         } catch (e) {
           console.error('検知 失敗（前回状態を保持）:', e);
         }
+        let rrRan = false;
         try {
-          await runRrDetection(env); // RR好機（15分ゲート・完全無料）
+          rrRan = await runRrDetection(env); // RR好機（15分ゲート・完全無料）
         } catch (e) {
+          rrRan = true; // 途中まで走った可能性があるので、この回はローリバを重ねない
           console.error('RR検知 失敗:', e);
+        }
+        if (!rrRan) {
+          try {
+            await runRoleRevDetection(env); // ローリバのラインへのタッチ（5分ゲート・Discord のみ）
+          } catch (e) {
+            console.error('ローリバ検知 失敗:', e);
+          }
         }
       })(),
     );
