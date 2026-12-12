@@ -2,7 +2,7 @@
 // Webhook の URL は秘密情報なのでコードには書かない。Alert Worker の secret（DISCORD_WEBHOOK_URL）から読む。
 
 export interface DiscordAlert {
-  pair: string; // alerts.pair（価格アラート=ペア名 / RR好機="RR:XAU/USD" / 不調="system" / テスト送信="test"）
+  pair: string; // alerts.pair（価格アラート=ペア名 / RR好機="RR:XAU/USD" / 不調="system" / テスト送信="test" / ローリバ="RV:USD/JPY"）
   title: string;
   body: string;
   ts: number; // 発生時刻（epoch ms）
@@ -14,12 +14,21 @@ const COLOR = {
   rr: 0x2563eb, // RR好機（青）
   system: 0xdc2626, // 通知システムの不調（赤）
   test: 0x6b7280, // テスト送信（グレー）
+  rolerev: 0x7c3aed, // ロールリバーサルのラインにタッチ（紫）
 } as const;
 
 export const alertKind = (pair: string): keyof typeof COLOR =>
-  pair === 'system' ? 'system' : pair === 'test' ? 'test' : pair.startsWith('RR:') ? 'rr' : 'price';
+  pair === 'system'
+    ? 'system'
+    : pair === 'test'
+      ? 'test'
+      : pair.startsWith('RR:')
+        ? 'rr'
+        : pair.startsWith('RV:')
+          ? 'rolerev'
+          : 'price';
 
-const KIND_LABEL = { price: '相場の急変', rr: 'RR好機', system: 'システム', test: 'テスト送信' } as const;
+const KIND_LABEL = { price: '相場の急変', rr: 'RR好機', system: 'システム', test: 'テスト送信', rolerev: 'ローリバ' } as const;
 
 /** Discord の Webhook の URL か（https の discord.com / discordapp.com の /api/webhooks/ だけ通す） */
 export const isDiscordWebhookUrl = (url: string | undefined | null): url is string => {
@@ -37,7 +46,8 @@ export const isDiscordWebhookUrl = (url: string | undefined | null): url is stri
 };
 
 /** Webhook に POST する JSON（埋め込み1件。題・本文・種類・時刻） */
-export const discordPayload = (a: DiscordAlert, appUrl?: string) => {
+// imageName を渡すと、同じメッセージに添付した画像（multipart の files[0]）を埋め込みの画像として表示する。
+export const discordPayload = (a: DiscordAlert, appUrl?: string, imageName?: string) => {
   const kind = alertKind(a.pair);
   return {
     username: 'LotSizing アラート',
@@ -47,6 +57,7 @@ export const discordPayload = (a: DiscordAlert, appUrl?: string) => {
         description: a.body.slice(0, 4000),
         color: COLOR[kind],
         ...(appUrl ? { url: appUrl } : {}),
+        ...(imageName ? { image: { url: `attachment://${imageName}` } } : {}),
         footer: { text: KIND_LABEL[kind] },
         timestamp: new Date(a.ts).toISOString(),
       },

@@ -7,6 +7,7 @@ describe('alertKind', () => {
     expect(alertKind('RR:XAU/USD')).toBe('rr');
     expect(alertKind('system')).toBe('system');
     expect(alertKind('test')).toBe('test');
+    expect(alertKind('RV:USD/JPY')).toBe('rolerev');
   });
 });
 
@@ -35,6 +36,10 @@ describe('discordPayload', () => {
       timestamp: '2026-12-12T03:00:00.000Z',
     });
     expect(p.allowed_mentions.parse).toEqual([]);
+  });
+  it('添付画像の名前を渡すと埋め込みに画像を出す', () => {
+    const p = discordPayload({ pair: 'RV:USD/JPY', title: 't', body: 'b', ts: 0 }, undefined, 'chart.png');
+    expect(p.embeds[0]).toMatchObject({ image: { url: 'attachment://chart.png' }, color: 0x7c3aed });
   });
   it('長すぎる題・本文は Discord の上限で切る', () => {
     const p = discordPayload({ pair: 'USD_JPY', title: 'a'.repeat(300), body: 'b'.repeat(5000), ts: 0 });
