@@ -51,7 +51,7 @@ import { discordPayload, isDiscordWebhookUrl } from '../../src/lib/discord';
 // ロールリバーサルのラインへのタッチ判定・通知文（フロントのテストと共有）。
 import { averageRange, formatRoleReversalAlert, isAlertableLine, lineTolerance, touchesLine } from '../../src/lib/roleReversalAlert';
 // 通知に添えるチャート画像（PNG を自前で描く。外部の画像サービスは使わない）。
-import { encodePng, renderChart } from '../../src/lib/chartPng';
+import { C as CHART_COLOR, encodePng, renderChart } from '../../src/lib/chartPng';
 
 interface Env {
   DB: D1Database;
@@ -66,9 +66,10 @@ const APP_URL = 'https://ozawakota.github.io/lotSizing-app/';
 
 // アラートを記録し（アプリ内の履歴・Web Push の元）、Discord にも送る。
 // Discord への送信に失敗しても、記録と Web Push は止めない。
-const recordAlert = async (env: Env, pair: string, title: string, body: string, ts: number): Promise<void> => {
+// png を渡すと Discord にはチャート画像つきで送る（アプリ内の履歴・Web Push は文字だけ）。
+const recordAlert = async (env: Env, pair: string, title: string, body: string, ts: number, png?: Uint8Array): Promise<void> => {
   await env.DB.prepare('INSERT INTO alerts (pair, title, body, created_at) VALUES (?, ?, ?, ?)').bind(pair, title, body, ts).run();
-  await sendDiscord(env, { pair, title, body, ts });
+  await sendDiscord(env, { pair, title, body, ts }, png);
 };
 
 // 結果: 'sent' / 'unset'（secret 未設定・URL が Discord の Webhook ではない）/ 'HTTP 404' などの失敗理由
@@ -454,7 +455,10 @@ const runRrDetection = async (env: Env): Promise<boolean> => {
         const retail = pf && bias ? `／個人 買い${Math.round(pf.longPct)}%・売り${Math.round(pf.shortPct)}%（${RETAIL_LABEL[bias.verdict]}）` : '';
         const body = `${RR_TF_LABEL[setup.tf]} ${dirJa}／リスク${setup.riskPips}pips・リワード${setup.rewardPips}pips が狙えます（スプレッド${setup.spreadPips}pips込み）${retail}${volNote}${unconfirmed}`;
         // pair 欄に "RR:" を付け、価格アラート(tag=pair)と別タグにして通知が衝突しないようにする。
-        await recordAlert(env, `RR:${disp}`, title, body, now);
+        // Discord にはその時間足のチャート（損切り=赤の破線・利確目標=緑の破線・現在値=点線）を添える。足は取得済みのものを使う。
+        const tfCandles = tfStructures.find((t) => t.tf === setup.tf)?.candles;
+        const png = isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL) && tfCandles ? await rrChart(tfCandles, setup) : null;
+        await recordAlert(env, `RR:${disp}`, title, body, now, png ?? undefined);
         await setMeta(env, cdKey, String(now + RR_COOLDOWN_MS));
         anyTriggered = true;
       }
@@ -525,6 +529,24 @@ const roleRevChart = async (symbol: string, tf: SlTimeframe, line: RvLine, price
     return await encodePng(img, deflateZlib);
   } catch (e) {
     console.error('ローリバ: チャート画像の作成失敗（文字だけで送る）:', e);
+    return null;
+  }
+};
+
+// RR好機のチャート（直近60本＋損切り・利確目標・現在値）。描けなければ null（文字だけで送る）。
+const rrChart = async (candles: Candle[], setup: RrSetup): Promise<Uint8Array | null> => {
+  try {
+    const img = renderChart({
+      candles: candles.slice(-60),
+      price: setup.entry,
+      marks: [
+        { price: setup.stop, color: CHART_COLOR.down, dash: 6 },
+        { price: setup.target, color: CHART_COLOR.up, dash: 6 },
+      ],
+    });
+    return await encodePng(img, deflateZlib);
+  } catch (e) {
+    console.error('RR検知: チャート画像の作成失敗（文字だけで送る）:', e);
     return null;
   }
 };

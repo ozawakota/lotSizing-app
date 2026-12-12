@@ -23,6 +23,7 @@ export interface ChartInput {
   level?: number; // 強調する水平線（ローリバのライン）
   tol?: number; // ラインの許容幅（帯で塗る）
   price?: number; // 現在値（点線）
+  marks?: { price: number; color: number; dash?: number }[]; // そのほかの水平線（RR好機の損切り・利確目標など。2px）
   width?: number;
   height?: number;
 }
@@ -51,6 +52,7 @@ export function renderChart(input: ChartInput): { pixels: Uint8Array; width: num
   const vals = bars.flatMap((b) => [b.high, b.low]);
   if (input.level != null) vals.push(input.level + (input.tol ?? 0), input.level - (input.tol ?? 0));
   if (input.price != null) vals.push(input.price);
+  for (const m of input.marks ?? []) if (Number.isFinite(m.price)) vals.push(m.price);
   let hi = Math.max(...vals);
   let lo = Math.min(...vals);
   const span0 = hi - lo || Math.abs(hi) * 0.001 || 1;
@@ -78,6 +80,9 @@ export function renderChart(input: ChartInput): { pixels: Uint8Array; width: num
     const x0 = cx - Math.floor(bodyW / 2);
     rect(x0, yOf(Math.max(open, b.close)), x0 + bodyW - 1, yOf(Math.min(open, b.close)), color); // 実体
   });
+
+  // 損切り・利確目標などの水平線（足の上に重ねる）
+  for (const m of input.marks ?? []) if (Number.isFinite(m.price)) hline(yOf(m.price), m.color, m.dash ?? 0, 2);
 
   // 現在値（点線）
   if (input.price != null) hline(yOf(input.price), C.price, 4);
