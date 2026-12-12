@@ -6,6 +6,7 @@ describe('alertKind', () => {
     expect(alertKind('USD_JPY')).toBe('price');
     expect(alertKind('RR:XAU/USD')).toBe('rr');
     expect(alertKind('system')).toBe('system');
+    expect(alertKind('test')).toBe('test');
   });
 });
 

@@ -2,7 +2,7 @@
 // Webhook の URL は秘密情報なのでコードには書かない。Alert Worker の secret（DISCORD_WEBHOOK_URL）から読む。
 
 export interface DiscordAlert {
-  pair: string; // alerts.pair（価格アラート=ペア名 / RR好機="RR:XAU/USD" / 不調="system"）
+  pair: string; // alerts.pair（価格アラート=ペア名 / RR好機="RR:XAU/USD" / 不調="system" / テスト送信="test"）
   title: string;
   body: string;
   ts: number; // 発生時刻（epoch ms）
@@ -13,12 +13,13 @@ const COLOR = {
   price: 0xf59e0b, // 相場の急変（アンバー）
   rr: 0x2563eb, // RR好機（青）
   system: 0xdc2626, // 通知システムの不調（赤）
+  test: 0x6b7280, // テスト送信（グレー）
 } as const;
 
 export const alertKind = (pair: string): keyof typeof COLOR =>
-  pair === 'system' ? 'system' : pair.startsWith('RR:') ? 'rr' : 'price';
+  pair === 'system' ? 'system' : pair === 'test' ? 'test' : pair.startsWith('RR:') ? 'rr' : 'price';
 
-const KIND_LABEL = { price: '相場の急変', rr: 'RR好機', system: 'システム' } as const;
+const KIND_LABEL = { price: '相場の急変', rr: 'RR好機', system: 'システム', test: 'テスト送信' } as const;
 
 /** Discord の Webhook の URL か（https の discord.com / discordapp.com の /api/webhooks/ だけ通す） */
 export const isDiscordWebhookUrl = (url: string | undefined | null): url is string => {

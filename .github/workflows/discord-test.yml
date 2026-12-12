@@ -1,0 +1,29 @@
+name: discord-test
+
+# Discord へのアラート通知のテスト送信（手動実行のみ: Actions → discord-test → Run workflow）。
+# Alert Worker（lotsizing-alert）の POST /discord-test を呼び、Worker が secret の DISCORD_WEBHOOK_URL へ
+# 決まった文面のテスト通知を1件送る。Webhook の URL は Worker の中だけにあり、ここでは扱わない。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Send test notification via Alert Worker
+        run: |
+          node -e '
+            fetch("https://lotsizing-alert.ozawa19890413.workers.dev/discord-test", { method: "POST" })
+              .then(async (r) => {
+                console.log("HTTP", r.status, await r.text());
+                if (!r.ok) process.exit(1);
+              })
+              .catch((e) => { console.error(e); process.exit(1); });
+          '
