@@ -104,7 +104,7 @@ const sendDiscord = async (
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: CORS_HEADERS });
 
 // POST /discord-test: Discord にテスト通知を1件送る（GitHub Actions の discord-test から実行）。
-// 決まった文面だけを送り、5分に1回まで（いたずらで連投されないように）。アラートの履歴には残さない。
+// 決まった文面（＋USD/JPY 1時間足のチャート画像）だけを送り、5分に1回まで（いたずらで連投されないように）。アラートの履歴には残さない。
 const DISCORD_TEST_INTERVAL_MS = 5 * 60 * 1000;
 const handleDiscordTest = async (env: Env): Promise<Response> => {
   if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) {
@@ -116,13 +116,37 @@ const handleDiscordTest = async (env: Env): Promise<Response> => {
     return json({ ok: false, error: `テスト送信は5分に1回までです（あと${Math.ceil((DISCORD_TEST_INTERVAL_MS - (now - last)) / 1000)}秒）` }, 429);
   }
   await setMeta(env, 'discord_test_at', String(now));
-  const result = await sendDiscord(env, {
-    pair: 'test',
-    title: 'テスト送信',
-    body: 'LotSizing のアラート通知のテストです。これが見えていれば、相場の急変・RR好機・通知システムの不調のアラートも Discord に届きます。',
-    ts: now,
-  });
-  return result === 'sent' ? json({ ok: true }) : json({ ok: false, error: `Discord への送信に失敗: ${result}` }, 502);
+  // 本番の通知と同じ方法でチャート画像を描いて添える（USD/JPY 1時間足の実データ＋ローリバのライン）。描けなければ文字だけ。
+  const chart = await testChart();
+  const result = await sendDiscord(
+    env,
+    {
+      pair: 'test',
+      title: 'テスト送信',
+      body:
+        'LotSizing のアラート通知のテストです。これが見えていれば、相場の急変・RR好機・ローリバ・通知システムの不調のアラートも Discord に届きます。' +
+        (chart ? `\n画像: ${chart.note}` : '\n（チャート画像は作れませんでした）'),
+      ts: now,
+    },
+    chart?.png,
+  );
+  return result === 'sent' ? json({ ok: true, chart: !!chart }) : json({ ok: false, error: `Discord への送信に失敗: ${result}` }, 502);
+};
+
+const testChart = async (): Promise<{ png: Uint8Array; note: string } | null> => {
+  try {
+    const inst = 'USD_JPY';
+    const { candles, currentRate } = await fetchCandles(SL_YAHOO_SYMBOL[inst], SL_YAHOO_INTERVAL['1h']);
+    const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst });
+    const line = isAlertableLine(rr) ? { level: rr.level, tol: lineTolerance(averageRange(candles.slice(-80)), pipSize(inst)) } : null;
+    const img = renderChart({ candles: candles.slice(-60), price: currentRate, ...(line ?? {}) });
+    const png = await encodePng(img, deflateZlib);
+    const note = `USD/JPY 1時間足 直近60本・現在 ${currentRate.toFixed(3)}${line ? `・ローリバのライン ${line.level.toFixed(3)}（紫）` : '（ブレイク済みのローリバのラインなし）'}`;
+    return { png, note };
+  } catch (e) {
+    console.error('テスト送信: チャート画像の作成失敗:', e);
+    return null;
+  }
 };
 
 const RECENT_WINDOW_MS = 15 * 60 * 1000; // /recent が返す直近アラートの範囲（push 配信遅延を吸収）
