@@ -63,18 +63,47 @@ const recordAlert = async (env: Env, pair: string, title: string, body: string, 
   await sendDiscord(env, { pair, title, body, ts });
 };
 
-const sendDiscord = async (env: Env, a: { pair: string; title: string; body: string; ts: number }): Promise<void> => {
-  if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) return;
+// 結果: 'sent' / 'unset'（secret 未設定・URL が Discord の Webhook ではない）/ 'HTTP 404' などの失敗理由
+const sendDiscord = async (env: Env, a: { pair: string; title: string; body: string; ts: number }): Promise<string> => {
+  if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) return 'unset';
   try {
     const res = await fetch(env.DISCORD_WEBHOOK_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(discordPayload(a, APP_URL)),
     });
-    if (!res.ok) console.error(`Discord 通知失敗: HTTP ${res.status}`); // URL はログに出さない
+    if (res.ok) return 'sent';
+    console.error(`Discord 通知失敗: HTTP ${res.status}`); // URL はログに出さない
+    return `HTTP ${res.status}`;
   } catch (e) {
-    console.error('Discord 通知失敗:', e instanceof Error ? e.message : String(e));
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error('Discord 通知失敗:', msg);
+    return msg;
   }
+};
+
+const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: CORS_HEADERS });
+
+// POST /discord-test: Discord にテスト通知を1件送る（GitHub Actions の discord-test から実行）。
+// 決まった文面だけを送り、5分に1回まで（いたずらで連投されないように）。アラートの履歴には残さない。
+const DISCORD_TEST_INTERVAL_MS = 5 * 60 * 1000;
+const handleDiscordTest = async (env: Env): Promise<Response> => {
+  if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) {
+    return json({ ok: false, error: 'DISCORD_WEBHOOK_URL が未設定か、Discord の Webhook の URL ではありません' }, 412);
+  }
+  const now = Date.now();
+  const last = Number((await getMeta(env, 'discord_test_at')) ?? '0');
+  if (now - last < DISCORD_TEST_INTERVAL_MS) {
+    return json({ ok: false, error: `テスト送信は5分に1回までです（あと${Math.ceil((DISCORD_TEST_INTERVAL_MS - (now - last)) / 1000)}秒）` }, 429);
+  }
+  await setMeta(env, 'discord_test_at', String(now));
+  const result = await sendDiscord(env, {
+    pair: 'test',
+    title: 'テスト送信',
+    body: 'LotSizing のアラート通知のテストです。これが見えていれば、相場の急変・RR好機・通知システムの不調のアラートも Discord に届きます。',
+    ts: now,
+  });
+  return result === 'sent' ? json({ ok: true }) : json({ ok: false, error: `Discord への送信に失敗: ${result}` }, 502);
 };
 
 const RECENT_WINDOW_MS = 15 * 60 * 1000; // /recent が返す直近アラートの範囲（push 配信遅延を吸収）
@@ -632,6 +661,7 @@ export default {
     if (req.method === 'POST' && pathname === '/subscribe') return handleSubscribe(req, env);
     if (req.method === 'POST' && pathname === '/unsubscribe') return handleUnsubscribe(req, env);
     if (req.method === 'POST' && pathname === '/rr-pref') return handleRrPref(req, env);
+    if (req.method === 'POST' && pathname === '/discord-test') return handleDiscordTest(env);
     if (req.method === 'GET' && pathname === '/recent') return handleRecent(env);
     if (req.method === 'GET' && pathname === '/alerts') return handleAlerts(env, new URL(req.url));
     if (req.method === 'GET' && pathname === '/vapidPublicKey') {
