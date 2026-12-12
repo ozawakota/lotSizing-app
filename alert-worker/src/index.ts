@@ -10,6 +10,7 @@
 //     GET  /recent      … 直近2分のアラート（SW が push 受信時に引く）
 //     GET  /alerts?limit=30 … アプリ内「最近のアラート」履歴（新しい順）
 //     GET  /vapidPublicKey … VAPID 公開鍵（任意・デバッグ用）
+// - Discord: secret の DISCORD_WEBHOOK_URL があれば、記録したアラート（相場の急変・RR好機・不調）を Discord にも送る。
 //
 // Web Push はペイロード暗号化(RFC8291)を避け、空ボディ＋VAPID署名のみで送信する。
 // SW は push 受信をトリガに /recent を取得し、tag=ペア で重複を排除して通知表示する。
@@ -41,6 +42,8 @@ import { analyzeDow, dowDirection } from '../../src/lib/dow';
 import { instrumentToFlowPair, retailBias, type FlowSnapshot, type PairFlow, type RetailBias } from '../../src/lib/flow';
 // 出来高フィルタ（RR好機通知）。CME先物の出来高から参加度/ダイバージェンスを判定。計算はフロントと共有。
 import { computeVolumeIndicators, RVOL_LABEL, VOLUME_SOURCES } from '../../src/lib/volume';
+// Discord の Webhook へのアラート通知（中身の組み立てはフロントのテストと共有）。
+import { discordPayload, isDiscordWebhookUrl } from '../../src/lib/discord';
 
 interface Env {
   DB: D1Database;
@@ -48,7 +51,31 @@ interface Env {
   VAPID_PRIVATE_KEY: string; // secret（base64url, 32バイト d 値）
   VAPID_SUBJECT: string; // var（例 mailto:you@example.com）
   STRENGTH?: Fetcher; // Service Binding（currency-strength Worker。/flow の建玉を取る。未設定なら建玉フィルタなし）
+  DISCORD_WEBHOOK_URL?: string; // secret（Discord の Webhook の URL）。未設定なら Discord には送らない
 }
+
+const APP_URL = 'https://ozawakota.github.io/lotSizing-app/';
+
+// アラートを記録し（アプリ内の履歴・Web Push の元）、Discord にも送る。
+// Discord への送信に失敗しても、記録と Web Push は止めない。
+const recordAlert = async (env: Env, pair: string, title: string, body: string, ts: number): Promise<void> => {
+  await env.DB.prepare('INSERT INTO alerts (pair, title, body, created_at) VALUES (?, ?, ?, ?)').bind(pair, title, body, ts).run();
+  await sendDiscord(env, { pair, title, body, ts });
+};
+
+const sendDiscord = async (env: Env, a: { pair: string; title: string; body: string; ts: number }): Promise<void> => {
+  if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) return;
+  try {
+    const res = await fetch(env.DISCORD_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(discordPayload(a, APP_URL)),
+    });
+    if (!res.ok) console.error(`Discord 通知失敗: HTTP ${res.status}`); // URL はログに出さない
+  } catch (e) {
+    console.error('Discord 通知失敗:', e instanceof Error ? e.message : String(e));
+  }
+};
 
 const RECENT_WINDOW_MS = 15 * 60 * 1000; // /recent が返す直近アラートの範囲（push 配信遅延を吸収）
 // 価格取得がこの回数（分）連続で失敗したら「健全性通知」を一度だけ送る。
@@ -177,9 +204,7 @@ const runDetection = async (env: Env): Promise<void> => {
     if (r.triggered) {
       const title = formatAlertTitle(pair, r.high, r.low);
       const body = formatAlertBody(pair, r.high, r.low);
-      await env.DB.prepare('INSERT INTO alerts (pair, title, body, created_at) VALUES (?, ?, ?, ?)')
-        .bind(pair, title, body, now)
-        .run();
+      await recordAlert(env, pair, title, body, now);
       anyTriggered = true;
     }
   }
@@ -371,9 +396,7 @@ const runRrDetection = async (env: Env): Promise<void> => {
         const retail = pf && bias ? `／個人 買い${Math.round(pf.longPct)}%・売り${Math.round(pf.shortPct)}%（${RETAIL_LABEL[bias.verdict]}）` : '';
         const body = `${RR_TF_LABEL[setup.tf]} ${dirJa}／リスク${setup.riskPips}pips・リワード${setup.rewardPips}pips が狙えます（スプレッド${setup.spreadPips}pips込み）${retail}${volNote}${unconfirmed}`;
         // pair 欄に "RR:" を付け、価格アラート(tag=pair)と別タグにして通知が衝突しないようにする。
-        await env.DB.prepare('INSERT INTO alerts (pair, title, body, created_at) VALUES (?, ?, ?, ?)')
-          .bind(`RR:${disp}`, title, body, now)
-          .run();
+        await recordAlert(env, `RR:${disp}`, title, body, now);
         await setMeta(env, cdKey, String(now + RR_COOLDOWN_MS));
         anyTriggered = true;
       }
@@ -404,14 +427,13 @@ const recordFeedFailure = async (env: Env, detail: string): Promise<void> => {
   await setMeta(env, 'feed_fail_count', String(count));
   const alerted = (await getMeta(env, 'feed_alerted')) === '1';
   if (count >= FEED_FAIL_ALERT_AFTER && !alerted) {
-    await env.DB.prepare('INSERT INTO alerts (pair, title, body, created_at) VALUES (?, ?, ?, ?)')
-      .bind(
-        'system',
-        '通知システムの不調',
-        '相場変動通知のデータ取得に失敗しています。価格ソース（Yahoo/gold-api）の稼働状況を確認してください。',
-        Date.now(),
-      )
-      .run();
+    await recordAlert(
+      env,
+      'system',
+      '通知システムの不調',
+      '相場変動通知のデータ取得に失敗しています。価格ソース（Yahoo/gold-api）の稼働状況を確認してください。',
+      Date.now(),
+    );
     await sendPushToAll(env);
     await setMeta(env, 'feed_alerted', '1');
   }

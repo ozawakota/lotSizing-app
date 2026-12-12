@@ -79,6 +79,13 @@ npx wrangler d1 execute lotsizing-alert --remote --file=./schema.sql
 npx wrangler secret put VAPID_PRIVATE_KEY
 ```
 
+Discord にもアラートを送るときは、Discord の Webhook の URL を secret `DISCORD_WEBHOOK_URL` に登録する（任意。未設定なら送らない）:
+```bash
+npx wrangler secret put DISCORD_WEBHOOK_URL
+```
+Cloudflare のダッシュボード（Workers & Pages → lotsizing-alert → 設定 → 変数とシークレット → 追加、種類「シークレット」）からも登録できる。
+URL は秘密情報なので、コード・`wrangler.toml`・コミットには書かない。
+
 ### 4. デプロイ
 ```bash
 npm install          # 初回のみ（wrangler を取得）
