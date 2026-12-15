@@ -95,7 +95,7 @@ import {
   type ForecastRecord,
 } from '../../src/lib/forecast';
 // 推定オーダーブック（自作の板情報）の型・推定ロジックはフロントと共有。
-import type { OrderBookPayload } from '../../src/lib/orderBook';
+import type { BookSide, OrderBookPayload } from '../../src/lib/orderBook';
 import {
   estimateOrderBook,
   positionBookFromRecords,
@@ -1460,6 +1460,19 @@ const buildMtf = async (env: Env, instrument: string, opts: { light?: boolean; s
     });
   }
 
+  // ロールリバーサルの「注文の集中」用の推定オーダーブック（/orderbook と同じ推定。1時間足の構造＋個人の建玉の偏り）。
+  // この足と同じ価格の基準（XAU は金先物のまま）で作るので、ラインの価格とそのまま比べられる。作れなければ配点から外す。
+  let rrBook: BookSide | null = null;
+  try {
+    const h1 = tfCandles[MTF_TIMEFRAMES.indexOf('1h')];
+    if (h1) {
+      const retail = (await loadRetailMix(env)).get(instrument.replace('_', '/')) ?? null;
+      rrBook = estimateOrderBook(h1.slice(0, -1), currentRate, instrument, { retail, now });
+    }
+  } catch (e) {
+    console.error('/mtf 推定オーダーブック（ロールリバーサル用）失敗:', e);
+  }
+
   // RR 評価: 各TFを上位TF（配列後方＝長い足）のスイングを目標に判定し、最良の好機を1件選ぶ。
   let rrOpportunity: (RrSetup & { tf: SlTimeframe }) | null = null;
   timeframes.forEach((t, i) => {
@@ -1472,6 +1485,7 @@ const buildMtf = async (env: Env, instrument: string, opts: { light?: boolean; s
       stoch: t.stoch,
       volumeLevel: t.volumeLevel,
       higherLevels,
+      orderBook: rrBook,
     });
     // 抵抗帯（表示用）: この足のスイングに、上位足の高安・出来高・ロールリバーサル・ダウ理論のラインを重ねて帯にする。
     const zoneExtra: LevelSource[] = [

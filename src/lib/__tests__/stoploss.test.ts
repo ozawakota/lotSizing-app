@@ -369,6 +369,28 @@ describe('scoreRoleReversal', () => {
     const r = scoreRoleReversal(breakHold, UP, { instrument: 'USD_JPY' });
     expect(Number.isFinite(r!.score)).toBe(true);
   });
+
+  // 板: 99〜107 を 0.5 刻み。ライン 103 付近（102.5〜103.5）だけ注文が厚い／どこも同じ、の2通り。
+  const book = (thickAt: number | null) => {
+    const buckets: [number, number, number][] = [];
+    for (let p = 99; p < 107; p += 0.5) {
+      const thick = thickAt != null && Math.abs(p + 0.25 - thickAt) <= 0.5;
+      buckets.push([p, thick ? 6 : 2, thick ? 6 : 2]);
+    }
+    return { time: 0, price: 103.5, bucketWidth: 0.5, buckets };
+  };
+
+  it('ライン付近に注文が集中しているほど信用度が上がり、何倍かを返す（板が無ければ配点に入らない）', () => {
+    const none = scoreRoleReversal(breakHold, UP, { instrument: 'USD_JPY' })!;
+    const flat = scoreRoleReversal(breakHold, UP, { instrument: 'USD_JPY', orderBook: book(null) })!;
+    const thick = scoreRoleReversal(breakHold, UP, { instrument: 'USD_JPY', orderBook: book(103) })!;
+    expect(none.orderRatio).toBeUndefined();
+    expect(flat.orderRatio).toBe(1);
+    expect(thick.orderRatio!).toBeGreaterThanOrEqual(1.8);
+    expect(thick.score).toBeGreaterThan(flat.score);
+    expect(flat.score).toBeLessThan(none.score); // 平均並み（集中なし）は 0 点の要素が加わる
+    expect(thick.score).toBeLessThanOrEqual(100);
+  });
 });
 
 describe('scanStructuralRrAll', () => {

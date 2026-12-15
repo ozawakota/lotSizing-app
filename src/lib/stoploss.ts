@@ -1,3 +1,4 @@
+import { concentrationAt, type BookSide } from './orderBook';
 // 損切り提案の純粋ドメインロジック。Worker とクライアントで共有する。
 // ロウソク足(OHLC)から構造（直近スイング高安・トレンド）を機械的に求め、方向に応じた
 // 損切り価格を算出する。プライスアクション分類(反転/戻り売り/押し目買い/レンジ)は
@@ -421,7 +422,9 @@ export function scanStructuralRr(
 // ---------------------------------------------------------------------------
 // 「旧レジサポラインがブレイク→役割転換→リテスト保持」として機能する確度をスコア化する。
 // 構成: ブレイク確認(30) + リテスト保持(25) + トレンド/モメンタム整合(15) + 出来高急増(15) +
-//       ラインの質(15)。出来高が無い(FXスポット=0/欠損)場合は出来高配点を外して再正規化する。
+//       ラインの質(15) + 注文の集中(15)。出来高が無い(FXスポット=0/欠損)・板が無い場合は、その配点を外して再正規化する。
+// 注文の集中: 推定オーダーブック（estimatedBook.ts）でライン付近に指値・逆指値が平均より多く集まっているほど高い
+//   （集まっているラインほど、そこで反発・加速の反応が出やすい）。
 
 export type RoleReversalState = 'none' | 'broken' | 'retest' | 'confirmed';
 export interface RoleReversal {
@@ -429,6 +432,7 @@ export interface RoleReversal {
   state: RoleReversalState; // 未ブレイク / ブレイク直後 / リテスト中 / 転換確認
   side: 'resistance' | 'support'; // 評価したライン（上抜け=resistance / 下抜け=support）
   level: number; // 評価したラインの価格（ブレイク済み=抜けたピボット / 未ブレイク=スイング高値・安値）
+  orderRatio?: number; // ライン付近の注文の集中（板全体の平均の何倍か）。板を渡したときだけ
 }
 
 const clamp01 = (x: number): number => (x < 0 ? 0 : x > 1 ? 1 : x);
@@ -471,6 +475,7 @@ export function scoreRoleReversal(
     stoch?: StochReading | null;
     volumeLevel?: number | null;
     higherLevels?: number[]; // 上位足のスイング価格（コンフルエンス加点）
+    orderBook?: BookSide | null; // 推定オーダーブック（注文の集中の判定。candles と同じ価格の基準で作ったもの）
   },
 ): RoleReversal | null {
   const win = candles.slice(-80); // 評価窓（直近最大80本）
@@ -587,10 +592,15 @@ export function scoreRoleReversal(
     { w: 0.15, v: quality },
   ];
   if (volumeConf !== null) parts.push({ w: 0.15, v: volumeConf });
+
+  // 注文の集中: ライン ± buffer の注文が板全体の平均の何倍か。平均並み(1倍)=0、2.5倍以上=満点。板が無ければ配点から外す。
+  const orderRatio = opts.orderBook ? concentrationAt(opts.orderBook, level, buffer) : null;
+  if (orderRatio !== null) parts.push({ w: 0.15, v: clamp01((orderRatio - 1) / 1.5) });
+
   const wsum = parts.reduce((a, p) => a + p.w, 0);
   const score = Math.round((100 * parts.reduce((a, p) => a + p.w * p.v, 0)) / wsum);
 
-  return { score, state, side, level };
+  return { score, state, side, level, ...(orderRatio !== null ? { orderRatio } : {}) };
 }
 
 // ---------------------------------------------------------------------------

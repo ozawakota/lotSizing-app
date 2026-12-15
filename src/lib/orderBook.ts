@@ -82,6 +82,23 @@ export function bookClusters(book: BookSide, price: number, maxPerKind = 2): Boo
   );
 }
 
+/**
+ * 注文の集中度: price の ± halfWidth（最低でもバケツ1つ分）に入るバケツの、注文（買い%＋売り%）の平均が、
+ * 板全体のバケツ平均の何倍か（1 = 平均並み・THICK_RATIO 以上 = 厚い）。バケツが無ければ null。
+ * ライン付近に指値・逆指値が集まっているほど、そこで反応（反発・加速）しやすいとみなす材料にする。
+ */
+export function concentrationAt(book: BookSide, price: number, halfWidth: number): number | null {
+  const bs = book.buckets;
+  if (!bs.length || !(book.bucketWidth > 0)) return null;
+  const totals = bs.map(([, l, s]) => l + s);
+  const mean = totals.reduce((a, b) => a + b, 0) / totals.length;
+  if (!(mean > 0)) return null;
+  const hw = Math.max(halfWidth, book.bucketWidth / 2);
+  const near = bs.filter(([p]) => Math.abs(p + book.bucketWidth / 2 - price) <= hw).map(([, l, s]) => l + s);
+  if (!near.length) return 0; // 板の範囲外＝注文の集中は無いとみなす
+  return Math.round((near.reduce((a, b) => a + b, 0) / near.length / mean) * 10) / 10;
+}
+
 /** ポジションブックの買い・売りの比率（現在値の上下 ±range 内のバケツを合計）。 */
 export function positionSkew(book: BookSide, price: number, range = Infinity): { longPct: number; shortPct: number } | null {
   let l = 0;
