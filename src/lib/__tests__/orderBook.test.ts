@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { bookClusters, bookPressure, planNotes, positionSkew, type BookSide } from '../orderBook';
+import { bookClusters, bookPressure, concentrationAt, planNotes, positionSkew, type BookSide } from '../orderBook';
 
 // 149.00〜151.00 を 0.05 刻み。ふだんは 0.5% ずつで、いくつかの価格帯だけ厚くする。
 const book = (thick: Record<string, [number, number]>, price = 150.0): BookSide => {
@@ -72,5 +72,22 @@ describe('bookPressure', () => {
   it('planNotes の注意点には一言（short）が付く', () => {
     const notes = planNotes({ direction: 'long', entry: 150.0, stop: 149.52, target: 150.8 }, ob, null, 150.0, fmt);
     expect(notes.every((n) => n.short.length > 0 && n.short.length <= 30)).toBe(true);
+  });
+});
+
+describe('concentrationAt', () => {
+  const b = (buckets: [number, number, number][]) => ({ time: 0, price: 150, bucketWidth: 0.1, buckets });
+  it('価格 ± 幅のバケツの注文が、板全体の平均の何倍か', () => {
+    const book = b([
+      [149.8, 1, 1],
+      [149.9, 1, 1],
+      [150.0, 4, 4], // 150.05 を中心に厚い
+      [150.1, 1, 1],
+    ]);
+    // 平均 = (2+2+8+2)/4 = 3.5、150.05 付近（幅0.05）は 8 → 2.3倍
+    expect(concentrationAt(book, 150.05, 0.05)).toBe(2.3);
+    expect(concentrationAt(book, 149.85, 0.05)).toBe(0.6);
+    expect(concentrationAt(book, 160, 0.05)).toBe(0); // 板の範囲外
+    expect(concentrationAt(b([]), 150, 0.05)).toBeNull();
   });
 });

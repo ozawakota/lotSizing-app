@@ -26,6 +26,10 @@ const STATE_LABEL: Record<Exclude<RoleReversalState, 'none'>, string> = {
 export const isAlertableLine = (rr: RoleReversal | null): rr is RoleReversal & { state: Exclude<RoleReversalState, 'none'> } =>
   !!rr && rr.state !== 'none' && Number.isFinite(rr.level);
 
+// 信用度の内訳のうち「注文の集中」（推定オーダーブックでライン付近の注文が平均の何倍か）。厚い（1.8倍以上）ときは強調。
+const orderNote = (ratio: number | undefined): string =>
+  ratio == null ? '' : ratio >= 1.8 ? `・注文が集中 ${ratio.toFixed(1)}倍` : `・注文 ${ratio.toFixed(1)}倍`;
+
 export function formatRoleReversalAlert(a: {
   pair: string; // 表示名（例 XAU/USD）
   tfLabel: string; // 例 1時間足
@@ -40,7 +44,7 @@ export function formatRoleReversalAlert(a: {
   return {
     title: `${a.pair} ${a.tfLabel} ローリバのラインにタッチ（${lv}）`,
     body:
-      `現在 ${a.price.toFixed(a.digits)}／${role}（${STATE_LABEL[a.rr.state]}・信用度 ${a.rr.score}）\n` +
+      `現在 ${a.price.toFixed(a.digits)}／${role}（${STATE_LABEL[a.rr.state]}・信用度 ${a.rr.score}${orderNote(a.rr.orderRatio)}）\n` +
       `${idea}。ローソク足の反応を見てから判断してください。`,
   };
 }

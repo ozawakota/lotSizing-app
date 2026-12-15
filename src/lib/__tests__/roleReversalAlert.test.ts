@@ -44,6 +44,13 @@ describe('formatRoleReversalAlert', () => {
     expect(m.body).toContain('旧レジスタンス → サポート（リテスト中・信用度 72）');
     expect(m.body).toContain('押し目買いの候補');
   });
+  it('注文の集中が分かれば信用度の横に添える（1.8倍以上は「集中」）', () => {
+    const base = { pair: 'USD/JPY', tfLabel: '1時間足', price: 150.15, digits: 3 };
+    const thick = formatRoleReversalAlert({ ...base, rr: { score: 80, state: 'retest', side: 'resistance', level: 150.1, orderRatio: 2.4 } });
+    expect(thick.body).toContain('信用度 80・注文が集中 2.4倍');
+    const flat = formatRoleReversalAlert({ ...base, rr: { score: 60, state: 'retest', side: 'resistance', level: 150.1, orderRatio: 1.1 } });
+    expect(flat.body).toContain('信用度 60・注文 1.1倍');
+  });
   it('下抜けしたサポートは「レジスタンス・戻り売りの候補」', () => {
     const m = formatRoleReversalAlert({
       pair: 'XAU/USD',

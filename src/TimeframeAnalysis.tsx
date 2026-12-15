@@ -623,6 +623,14 @@ function RoleReversalRow({
           </span>
         </div>
       )}
+      {rr.orderRatio != null && (
+        <div className="mt-1 flex items-center justify-between text-[11px]">
+          <span className="text-gray-500">注文の集中（推定の板）</span>
+          <span className={`tabular-nums font-semibold ${rr.orderRatio >= 1.8 ? 'text-violet-700' : 'text-gray-600'}`}>
+            平均の {rr.orderRatio.toFixed(1)} 倍{rr.orderRatio >= 1.8 ? '（集中）' : ''}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

@@ -52,6 +52,9 @@ import { discordPayload, isDiscordWebhookUrl } from '../../src/lib/discord';
 import { averageRange, formatRoleReversalAlert, isAlertableLine, lineTolerance, touchesLine } from '../../src/lib/roleReversalAlert';
 // 通知に添えるチャート画像（PNG を自前で描く。外部の画像サービスは使わない）。
 import { C as CHART_COLOR, encodePng, renderChart } from '../../src/lib/chartPng';
+// ローリバの信用度の「注文の集中」（推定オーダーブック）。
+import { estimateOrderBook } from '../../src/lib/estimatedBook';
+import type { BookSide } from '../../src/lib/orderBook';
 
 interface Env {
   DB: D1Database;
@@ -149,10 +152,12 @@ const handleRoleRevTest = async (env: Env): Promise<Response> => {
   for (const inst of RV_INSTRUMENTS) {
     const symbol = SL_YAHOO_SYMBOL[inst];
     if (!symbol) continue;
+    let book: BookSide | null = null; // 1時間足から作り、4時間足のラインにも使う
     for (const tf of RV_TFS) {
       try {
         const { candles, currentRate } = await fetchCandles(symbol, SL_YAHOO_INTERVAL[tf]);
-        const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst });
+        if (tf === '1h') book = rvBook(candles, currentRate, inst);
+        const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst, orderBook: book });
         if (!isAlertableLine(rr)) continue;
         const line: RvLine = { rr, tol: lineTolerance(averageRange(candles.slice(-80)), pipSize(inst)) };
         const digits = RV_DIGITS[inst] ?? 5;
@@ -184,7 +189,10 @@ const testChart = async (): Promise<{ png: Uint8Array; note: string } | null> =>
   try {
     const inst = 'USD_JPY';
     const { candles, currentRate } = await fetchCandles(SL_YAHOO_SYMBOL[inst], SL_YAHOO_INTERVAL['1h']);
-    const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst });
+    const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), {
+      instrument: inst,
+      orderBook: rvBook(candles, currentRate, inst),
+    });
     const line = isAlertableLine(rr) ? { level: rr.level, tol: lineTolerance(averageRange(candles.slice(-80)), pipSize(inst)) } : null;
     const img = renderChart({ candles: candles.slice(-60), price: currentRate, ...(line ?? {}) });
     const png = await encodePng(img, deflateZlib);
@@ -560,6 +568,16 @@ interface RvLine {
   tol: number; // タッチとみなす許容幅（価格）
 }
 
+// ローリバの「注文の集中」用の推定オーダーブック（TF分析・/orderbook と同じ estimateOrderBook。1時間足の構造から）。
+// 個人の建玉の偏りは使わない（足だけで作る）。作れなければ null（信用度の配点から外れる）。
+const rvBook = (h1: Candle[], price: number, inst: string): BookSide | null => {
+  try {
+    return estimateOrderBook(h1.slice(0, -1), price, inst);
+  } catch {
+    return null;
+  }
+};
+
 const loadRvLines = async (env: Env, now: number): Promise<Record<string, RvLine>> => {
   const cached = await getMeta(env, 'rv_lines');
   if (cached) {
@@ -574,10 +592,12 @@ const loadRvLines = async (env: Env, now: number): Promise<Record<string, RvLine
   for (const inst of RV_INSTRUMENTS) {
     const symbol = SL_YAHOO_SYMBOL[inst];
     if (!symbol) continue;
+    let book: BookSide | null = null; // 1時間足から作り、4時間足のラインにも使う（RV_TFS は 1h → 4h の順）
     for (const tf of RV_TFS) {
       try {
         const { candles, currentRate } = await fetchCandles(symbol, SL_YAHOO_INTERVAL[tf]);
-        const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst });
+        if (tf === '1h') book = rvBook(candles, currentRate, inst);
+        const rr = scoreRoleReversal(candles, computeStructure(candles, currentRate), { instrument: inst, orderBook: book });
         if (isAlertableLine(rr)) {
           lines[`${inst}:${tf}`] = { rr, tol: lineTolerance(averageRange(candles.slice(-80)), pipSize(inst)) };
         }
