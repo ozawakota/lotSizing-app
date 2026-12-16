@@ -90,25 +90,26 @@ describe('evaluate', () => {
     expect(r.samples).toEqual([]);
   });
 
-  it('XAU/USD は 15分で8ドル以上動いたら発火する', () => {
+  it('XAU/USD は 15分で20ドル以上動いたら発火し、休止は 60 分', () => {
     const now = T0 + min(5);
     const r = evaluate({
       pair: 'XAU/USD',
-      samples: [{ ts: T0, bid: 2650 }],
-      newSample: { ts: now, bid: 2658 },
+      samples: [{ ts: T0, bid: 4200 }],
+      newSample: { ts: now, bid: 4220 },
       cooldownUntil: null,
       now,
     });
     expect(r.triggered).toBe(true);
-    expect(r.rangePips).toBeCloseTo(8, 6);
+    expect(r.rangePips).toBeCloseTo(20, 6);
+    expect(r.cooldownUntil).toBe(now + 60 * 60 * 1000);
   });
 
-  it('XAU/USD は 8ドル未満では発火しない（旧しきい値5ドルでは鳴らない）', () => {
+  it('XAU/USD は 20ドル未満では発火しない（旧しきい値8ドルでは鳴らない）', () => {
     const now = T0 + min(5);
     const r = evaluate({
       pair: 'XAU/USD',
-      samples: [{ ts: T0, bid: 2650 }],
-      newSample: { ts: now, bid: 2655 },
+      samples: [{ ts: T0, bid: 4200 }],
+      newSample: { ts: now, bid: 4212 },
       cooldownUntil: null,
       now,
     });

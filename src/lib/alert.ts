@@ -1,10 +1,11 @@
 // 相場変動通知（外貨ex 準拠）の純粋ドメインロジック。
 // 仕様: 対象ペアの Bid レートについて「過去15分以内の高値 − 安値 ≥ しきい値」で発火。
-// 発火後は 15 分間そのペアの測定を休止（クールダウン）する。
+// 発火後はそのペアの測定を休止（クールダウン）する。既定 15 分、ペアごとに cooldownMs で変えられる。
 //
 // しきい値はペアごとに持つ:
 //  - FX は 25pips（JPY クロス=0.01/pip、ドルストレート=0.0001/pip）。
 //  - XAU/USD（ゴールド）は pip 概念が合わないため「ドル」で判定（1単位=1ドル、しきい値=ドル）。
+//    価格が高く（数千ドル）8ドル（約0.2%）では鳴りすぎたため、20ドル（約0.5%）・休止 60 分にしている。
 //
 // Worker(Cron 毎分) が OANDA practice から Bid を取得し、本モジュールで判定する。
 // 判定は副作用のない純関数に閉じ込め、Worker・テストから共有する。
@@ -17,12 +18,13 @@ interface PairConfig {
   thresholdPips: number; // 発火しきい値（pipSize 単位の個数）
   unit: 'pips' | '円' | 'ドル'; // 通知文の単位表記
   digits: number; // 通知文でのレート表示小数桁
+  cooldownMs?: number; // 発火後の測定休止（省略時 COOLDOWN_MS）
 }
 
 // 対象ペアと判定設定。ここを編集すれば対象の増減・しきい値変更ができる。
 export const PAIR_CONFIG: Record<AlertPair, PairConfig> = {
   'GBP/JPY': { oanda: 'GBP_JPY', pipSize: 0.01, thresholdPips: 25, unit: 'pips', digits: 3 },
-  'XAU/USD': { oanda: 'XAU_USD', pipSize: 1, thresholdPips: 8, unit: 'ドル', digits: 2 },
+  'XAU/USD': { oanda: 'XAU_USD', pipSize: 1, thresholdPips: 20, unit: 'ドル', digits: 2, cooldownMs: 60 * 60 * 1000 },
   'AUD/USD': { oanda: 'AUD_USD', pipSize: 0.0001, thresholdPips: 25, unit: 'pips', digits: 5 },
   'GBP/USD': { oanda: 'GBP_USD', pipSize: 0.0001, thresholdPips: 25, unit: 'pips', digits: 5 },
 };
@@ -103,7 +105,7 @@ export function evaluate(input: EvalInput): EvalResult {
   const low = Math.min(...windowed.map((s) => s.bid));
 
   if (rp >= PAIR_CONFIG[pair].thresholdPips) {
-    return { samples: [], cooldownUntil: now + COOLDOWN_MS, triggered: true, rangePips: rp, high, low };
+    return { samples: [], cooldownUntil: now + (PAIR_CONFIG[pair].cooldownMs ?? COOLDOWN_MS), triggered: true, rangePips: rp, high, low };
   }
   return { samples: windowed, cooldownUntil: null, triggered: false, rangePips: rp, high, low };
 }

@@ -353,6 +353,11 @@ const RR_INSTRUMENTS = ['XAU_USD', 'USD_JPY', 'EUR_USD', 'GBP_USD'];
 const RR_TFS: SlTimeframe[] = ['15m', '30m', '1h', '4h'];
 const RR_SCAN_INTERVAL_MS = 15 * 60 * 1000; // 走査間隔（毎分 scheduled の中でゲート）
 const RR_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 同「ペア＋TF＋方向」の再通知休止
+// ペアごとの絞り込み。perDirection=true のペアは、時間足をまとめて「ペア＋方向」で1件（長い足を優先）にし、休止も方向単位で cooldownMs。
+// XAU/USD は値動きが大きく、同じ局面で時間足ごとに何件も届いて多すぎたため。
+const RR_PAIR_RULE: Record<string, { perDirection: boolean; cooldownMs: number }> = {
+  XAU_USD: { perDirection: true, cooldownMs: 4 * 60 * 60 * 1000 },
+};
 const RR_DISPLAY: Record<string, string> = { XAU_USD: 'XAU/USD', USD_JPY: 'USD/JPY', EUR_USD: 'EUR/USD', GBP_USD: 'GBP/USD' };
 const RR_TF_LABEL: Record<SlTimeframe, string> = { '15m': '15分足', '30m': '30分足', '1h': '1時間足', '4h': '4時間足' };
 // 出来高の取得元（CME先物。XAU は GC=F、6J=F はスポットの逆数クォートなので invert）。
@@ -483,9 +488,14 @@ const runRrDetection = async (env: Env): Promise<boolean> => {
       const setups = scanStructuralRrAll(tfStructures, inst, RR_MIN, typicalSpreadPips(inst));
       const disp = RR_DISPLAY[inst] ?? inst;
       let pageRr: PageRr | null | undefined; // TF分析の判定（候補が出たときだけ取得）
-      for (const setup of setups) {
-        // クールダウン判定（同 ペア＋TF＋方向 は RR_COOLDOWN_MS 再通知しない）。TFごとに独立。
-        const cdKey = `rr_cd:${inst}:${setup.tf}:${setup.direction}`;
+      const rule = RR_PAIR_RULE[inst];
+      const notifiedDirs = new Set<string>(); // perDirection のペア: この回に通知した方向
+      // perDirection のペアは長い足から見る（同じ方向で最初に条件を満たした1件だけ通知）。
+      const ordered = rule?.perDirection ? [...setups].reverse() : setups;
+      for (const setup of ordered) {
+        if (rule?.perDirection && notifiedDirs.has(setup.direction)) continue;
+        // クールダウン判定（通常は ペア＋TF＋方向 ごとに RR_COOLDOWN_MS。perDirection のペアは ペア＋方向 ごとに rule.cooldownMs）。
+        const cdKey = rule?.perDirection ? `rr_cd:${inst}:${setup.direction}` : `rr_cd:${inst}:${setup.tf}:${setup.direction}`;
         const cdUntil = Number((await getMeta(env, cdKey)) ?? '0');
         if (now < cdUntil) continue;
 
@@ -538,7 +548,8 @@ const runRrDetection = async (env: Env): Promise<boolean> => {
         const tfCandles = tfStructures.find((t) => t.tf === setup.tf)?.candles;
         const png = isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL) && tfCandles ? await rrChart(tfCandles, setup) : null;
         await recordAlert(env, `RR:${disp}`, title, body, now, png ?? undefined);
-        await setMeta(env, cdKey, String(now + RR_COOLDOWN_MS));
+        await setMeta(env, cdKey, String(now + (rule?.cooldownMs ?? RR_COOLDOWN_MS)));
+        notifiedDirs.add(setup.direction);
         anyTriggered = true;
       }
     } catch (e) {
