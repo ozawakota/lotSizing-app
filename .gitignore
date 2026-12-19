@@ -43,3 +43,6 @@ screenshots/
 .dev.vars
 
 _survey_docs/
+
+# Python のキャッシュ（.githooks のフックが実行時に作る）
+__pycache__/
