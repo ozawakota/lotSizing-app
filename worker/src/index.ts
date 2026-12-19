@@ -10,7 +10,7 @@
 //   起点を選んで累積対数強弱を計算・折れ線表示する。
 //
 // 強弱の計算式はフロントと共有: ../../src/lib/strength.ts（computeCumulativeStrength）
-import { type JpyPairCurrency, type RateSeries } from '../../src/lib/strength';
+import { computeCumulativeStrength, findStartIndex, type JpyPairCurrency, type RateSeries } from '../../src/lib/strength';
 import { sessionStatusText } from '../../src/lib/session';
 // 取引量・センチメント(/flow)のロジック/型もフロントと共有: ../../src/lib/flow.ts
 import {
@@ -36,6 +36,14 @@ import {
 } from '../../src/lib/flow';
 // /news の為替ニュース＋売買シグナルのロジック/型もフロントと共有。
 import { filterEconEvents, formatEconDigest, parseRssItems, type EconEvent, type NewsItem } from '../../src/lib/news';
+import {
+  buildEconContext,
+  buildEconExplainPrompt,
+  econEventKey,
+  econExplainCacheKey,
+  parseEconExplain,
+  type EconExplainResponse,
+} from '../../src/lib/econExplain';
 // 五十日・月末・季節性などのアノマリー判定（フロントの為替ニュースタブと共有）。
 import { detectAnomalies, formatAnomalyDigest, type Anomaly } from '../../src/lib/anomaly';
 // ダウ理論の判定（TF分析・好機ボード・RR好機通知の RR の方向に使う）と、TF分析の抵抗帯。
@@ -1064,6 +1072,68 @@ const buildNews = async (env: Env): Promise<NewsPayload> => {
   };
   await env.STRENGTH_KV.put(KV_NEWS, JSON.stringify(payload));
   return payload;
+};
+
+// /econ-explain: 経済指標の AI 解説（ニュースページの経済指標タブで、行をタップしたときに作る）。
+// - 指標は ?date=&country=&title= で指し、手元の経済指標カレンダーにあるものだけ解説する（任意の文章を AI に渡さない）。
+// - 予想と前回の比較・上振れ／下振れのシナリオ・アプリ内の状況（予測の買い%・当日の通貨強弱）との関連を書かせる。
+// - 結果は KV に 3 時間控える（予想・前回が変われば別の控え）。AI の無料枠をほとんど使わない。
+const ECON_EXPLAIN_TTL_S = 3 * 60 * 60;
+const jsonRes = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: CORS_HEADERS });
+
+const handleEconExplain = async (env: Env, reqUrl: URL): Promise<Response> => {
+  const want = {
+    date: reqUrl.searchParams.get('date') ?? '',
+    country: reqUrl.searchParams.get('country') ?? '',
+    title: reqUrl.searchParams.get('title') ?? '',
+  };
+  if (!want.date || !want.country || !want.title) return jsonRes({ error: '指標の指定がありません' }, 400);
+  const { events } = await getEconCalendar(env);
+  const event = events.find((e) => econEventKey(e) === econEventKey(want));
+  if (!event) return jsonRes({ error: 'この指標は今週の一覧にありません。ページを更新してください' }, 404);
+
+  const cacheKey = econExplainCacheKey(event);
+  const cached = await env.STRENGTH_KV.get(cacheKey);
+  if (cached) return new Response(cached, { headers: CORS_HEADERS });
+
+  // アプリ内の状況: ニュースの予測（3時間ごと）と、当日の通貨強弱（intraday の 15 分足）。
+  let signals: PairSignal[] = [];
+  try {
+    const newsRaw = await env.STRENGTH_KV.get(KV_NEWS);
+    signals = newsRaw ? ((JSON.parse(newsRaw) as NewsPayload).signals ?? []) : [];
+  } catch {
+    signals = [];
+  }
+  let strength: { currency: string; changePct: number }[] = [];
+  try {
+    const intradayRaw = await env.STRENGTH_KV.get(KV_INTRADAY);
+    const series = intradayRaw ? (JSON.parse(intradayRaw) as RateSeries) : null;
+    if (series?.datetimes?.length) {
+      strength = computeCumulativeStrength(series, findStartIndex(series.datetimes, 'today', new Date())).latest;
+    }
+  } catch {
+    strength = [];
+  }
+  const context = buildEconContext(event.country, signals, strength);
+
+  try {
+    const r = await env.AI.run(SUMMARY_MODEL, {
+      messages: [
+        { role: 'system', content: 'あなたはFXアナリストです。経済指標を日本語でわかりやすく解説し、指示されたJSONのみを厳密に返します。' },
+        { role: 'user', content: buildEconExplainPrompt(event, context) },
+      ],
+    });
+    const explain = parseEconExplain((r as { response?: unknown }).response);
+    if (!explain) return jsonRes({ error: 'AI の解説を読み取れませんでした。少し待ってからもう一度お試しください' }, 502);
+    const body: EconExplainResponse = { event, explain, context, generatedAt: Date.now() };
+    const text = JSON.stringify(body);
+    await env.STRENGTH_KV.put(cacheKey, text, { expirationTtl: ECON_EXPLAIN_TTL_S });
+    return new Response(text, { headers: CORS_HEADERS });
+  } catch (e) {
+    console.error('/econ-explain 生成失敗:', e);
+    return jsonRes({ error: `AI の解説を作れませんでした（${String(e).slice(0, 120)}）` }, 502);
+  }
 };
 
 // /news: KV が新しければ返す。古い/無ければ再生成。失敗時は古いキャッシュで代替。
@@ -2338,11 +2408,12 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     // CORS プリフライト。
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS_HEADERS });
-    // ルーティング: /flow=取引量、/news=ニュース、/stoploss=損切り提案、/mtf=TF分析、/ltf=下位足、/ranking=ランキング、/volume=4h出来高、/system-status=エラー通知、他=通貨強弱。
+    // ルーティング: /flow=取引量、/news=ニュース、/econ-explain=経済指標のAI解説、/stoploss=損切り提案、/mtf=TF分析、/ltf=下位足、/ranking=ランキング、/volume=4h出来高、/system-status=エラー通知、他=通貨強弱。
     const reqUrl = new URL(req.url);
     const pathname = reqUrl.pathname;
     if (pathname === '/flow') return handleFlow(env);
     if (pathname === '/news') return handleNews(env);
+    if (pathname === '/econ-explain') return handleEconExplain(env, reqUrl);
     if (pathname === '/stoploss') return handleStopLoss(env, reqUrl);
     if (pathname === '/mtf') return handleMtf(env, reqUrl);
     if (pathname === '/ltf') return handleLtf(reqUrl);
