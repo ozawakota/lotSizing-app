@@ -16,6 +16,7 @@ import {
   type TrendLabel,
 } from '@/lib/signal';
 import type { EconEvent } from '@/lib/news';
+import type { EconExplainResponse } from '@/lib/econExplain';
 import { ANOMALY_BIAS_LABEL, anomaliesForPair, detectAnomalies, type Anomaly, type AnomalyBias, type AnomalyKind } from '@/lib/anomaly';
 import { LIST_ITEM_RESET, LIST_RESET } from '@/lib/listReset';
 import type { ForecastAccuracy, HitRate } from '@/lib/forecast';
@@ -529,29 +530,137 @@ const Pill: FC<{ on: boolean; onClick: () => void; children: React.ReactNode }> 
   </button>
 );
 
+// 経済指標の AI 解説の取得先（VITE_NEWS_URL の /news を /econ-explain に置き換える）。
+const econExplainUrl = (e: EconEvent): string | null => {
+  const base = import.meta.env.VITE_NEWS_URL as string | undefined;
+  if (!base) return null;
+  const q = new URLSearchParams({ date: e.date, country: e.country, title: e.title });
+  return `${base.replace(/\/news\/?$/, '')}/econ-explain?${q.toString()}`;
+};
+
+const fetchEconExplain = async (e: EconEvent): Promise<EconExplainResponse> => {
+  const url = econExplainUrl(e);
+  if (!url) throw new Error('ニュースエンドポイント(VITE_NEWS_URL)が未設定です');
+  const res = await fetch(url);
+  const data = (await res.json().catch(() => null)) as EconExplainResponse | { error: string } | null;
+  if (data && 'error' in data) throw new Error(data.error);
+  if (!res.ok || !data) throw new Error(`解説API HTTP ${res.status}`);
+  return data;
+};
+
+// AI 解説の1項目（見出し＋本文）。
+const ExplainItem: FC<{ label: string; tone: string; text: string }> = ({ label, tone, text }) =>
+  text ? (
+    <div>
+      <p className={`text-[10px] font-bold ${tone}`}>{label}</p>
+      <p className="mt-0.5 text-[11px] leading-relaxed text-gray-700">{text}</p>
+    </div>
+  ) : null;
+
+// AI 解説のパネル。開いたときに初めて取得する（結果は行が消えるまで保持）。
+const EconExplainPanel: FC<{ e: EconEvent }> = ({ e }) => {
+  const [data, setData] = useState<EconExplainResponse | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
+  const [error, setError] = useState<string>('');
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      setData(await fetchEconExplain(e));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '解説を取得できませんでした');
+    } finally {
+      setLoading(false);
+    }
+  }, [e]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (loading && !data) {
+    return (
+      <p className="flex items-center gap-1.5 text-[11px] text-gray-500">
+        <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+        AI が解説を作っています（数秒かかります）
+      </p>
+    );
+  }
+  if (error) {
+    return (
+      <div className="text-[11px] text-red-600">
+        <p>{error}</p>
+        <button type="button" onClick={() => void load()} className="mt-1 rounded-full bg-white text-gray-700 shadow-sm">
+          <span className="block px-2 py-0.5">もう一度</span>
+        </button>
+      </div>
+    );
+  }
+  if (!data) return null;
+  const { explain, context } = data;
+  return (
+    <div className="space-y-2">
+      <ExplainItem label="予想と前回の比較" tone="text-gray-800" text={explain.comparison} />
+      <ExplainItem label="▲ 上振れ（予想より強い）なら" tone="text-green-700" text={explain.upside} />
+      <ExplainItem label="▼ 下振れ（予想より弱い）なら" tone="text-red-700" text={explain.downside} />
+      <ExplainItem label="アプリ内の状況との関連" tone="text-purple-700" text={explain.context} />
+      {context.signals.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {context.signals.map((s) => (
+            <span key={s.pair} className="rounded bg-white px-1.5 py-0.5 text-[10px] tabular-nums text-gray-600 shadow-sm">
+              {s.pair} 買い{s.buyPct}%
+            </span>
+          ))}
+        </div>
+      )}
+      <p className="text-[10px] text-gray-400">※ AI による参考の解説です（投資助言ではありません）。{fmtAgo(new Date(data.generatedAt).toISOString(), Date.now())}に作成。</p>
+    </div>
+  );
+};
+
 // 経済指標の1行。左に時刻、右に通貨・指標名・予想/前回。発表済みは薄く、3時間以内は「まもなく」。
+// 行をタップすると AI の解説（予想と前回の比較・上振れ／下振れのシナリオ・アプリ内の状況との関連）が開く。
 const EconRow: FC<{ e: EconEvent; now: number }> = ({ e, now }) => {
+  const [open, setOpen] = useState<boolean>(false);
   const t = new Date(e.date).getTime();
   const past = t < now;
   const soon = !past && t - now <= SOON_MS;
   return (
-    <li style={LIST_ITEM_RESET} className={`flex items-center gap-3 px-3 py-2 ${past ? 'opacity-50' : ''} ${soon ? 'bg-amber-50' : ''}`}>
-      <span className="w-11 shrink-0 text-sm font-bold tabular-nums text-gray-800">{fmtTime(e.date)}</span>
-      <div className="min-w-0 flex-1">
-        <p className="flex items-center gap-1.5">
-          <span className="shrink-0 rounded bg-gray-800 px-1.5 py-0.5 text-[10px] font-bold text-white">{e.country}</span>
-          <span className="truncate text-xs font-semibold text-gray-800">{e.title}</span>
-        </p>
-        {(e.forecast || e.previous) && (
-          <p className="mt-0.5 text-[10px] tabular-nums text-gray-500">
-            予想 <span className="font-semibold text-gray-700">{e.forecast || '—'}</span>
-            <span className="mx-1 text-gray-300">|</span>
-            前回 <span className="text-gray-700">{e.previous || '—'}</span>
-          </p>
-        )}
-      </div>
-      {soon && <span className="shrink-0 rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-white">まもなく</span>}
-      {past && <span className="shrink-0 text-[10px] text-gray-400">発表済み</span>}
+    <li style={LIST_ITEM_RESET} className={soon ? 'bg-amber-50' : ''}>
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className={`flex w-full items-center gap-3 text-left ${past && !open ? 'opacity-50' : ''}`}
+      >
+        <span className="flex w-full items-center gap-3 px-3 py-2">
+          <span className="w-11 shrink-0 text-sm font-bold tabular-nums text-gray-800">{fmtTime(e.date)}</span>
+          <span className="block min-w-0 flex-1">
+            <span className="flex items-center gap-1.5">
+              <span className="shrink-0 rounded bg-gray-800 px-1.5 py-0.5 text-[10px] font-bold text-white">{e.country}</span>
+              <span className="truncate text-xs font-semibold text-gray-800">{e.title}</span>
+            </span>
+            {(e.forecast || e.previous) && (
+              <span className="mt-0.5 block text-[10px] tabular-nums text-gray-500">
+                予想 <span className="font-semibold text-gray-700">{e.forecast || '—'}</span>
+                <span className="mx-1 text-gray-300">|</span>
+                前回 <span className="text-gray-700">{e.previous || '—'}</span>
+              </span>
+            )}
+          </span>
+          {soon && <span className="shrink-0 rounded-full bg-amber-500 px-2 py-0.5 text-[10px] font-bold text-white">まもなく</span>}
+          {past && <span className="shrink-0 text-[10px] text-gray-400">発表済み</span>}
+          <span className="flex shrink-0 items-center gap-0.5 text-[10px] font-semibold text-purple-600">
+            <Sparkles className="h-3 w-3" aria-hidden="true" />
+            AI
+            <ChevronDown className={`h-3 w-3 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden="true" />
+          </span>
+        </span>
+      </button>
+      {open && (
+        <div className="mx-3 mb-2 rounded-lg bg-purple-50/60 px-3 py-2">
+          <EconExplainPanel e={e} />
+        </div>
+      )}
     </li>
   );
 };
@@ -748,7 +857,7 @@ const NewsSummary: FC = () => {
           ) : (
             <p className="rounded-xl bg-white py-6 text-center text-xs text-gray-500">今週の残りに高重要度の指標はありません。</p>
           )}
-          <p className="text-[10px] text-gray-400">※ 高重要度のみ。時刻はJST。「まもなく」は3時間以内。予想/前回は発表前の暫定値を含みます（出典: ForexFactory）。</p>
+          <p className="text-[10px] text-gray-400">※ 高重要度のみ。時刻はJST。「まもなく」は3時間以内。行をタップすると AI の解説が開きます。予想/前回は発表前の暫定値を含みます（出典: ForexFactory）。</p>
         </>
       )}
 
