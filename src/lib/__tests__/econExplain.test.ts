@@ -23,7 +23,7 @@ const sig = (pair: PairSignal['pair'], buyPct: number, confidence = 0.5): PairSi
   pair,
   buyPct,
   confidence,
-  trend: '中立',
+  trend: 'neutral',
   trendPct: 50,
   rationale: '',
 });
