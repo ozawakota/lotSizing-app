@@ -46,6 +46,7 @@ import { analyzeDow, dowDirection } from '../../src/lib/dow';
 import { instrumentToFlowPair, retailBias, type FlowSnapshot, type PairFlow, type RetailBias } from '../../src/lib/flow';
 // 出来高フィルタ（RR好機通知）。CME先物の出来高から参加度/ダイバージェンスを判定。計算はフロントと共有。
 import { computeVolumeIndicators, RVOL_LABEL, VOLUME_SOURCES } from '../../src/lib/volume';
+import { isQuoteStale, quoteAgeLabel, yahooLastTradeMs } from '../../src/lib/quoteFreshness';
 // Discord の Webhook へのアラート通知（中身の組み立てはフロントのテストと共有）。
 import { discordPayload, isDiscordWebhookUrl } from '../../src/lib/discord';
 // ロールリバーサルのラインへのタッチ判定・通知文（フロントのテストと共有）。
@@ -367,11 +368,12 @@ const RR_VOLUME_SYMBOL: Record<string, { symbol: string; invert: boolean }> = Ob
 );
 
 // Yahoo chart から OHLC ロウソク足＋現在値を取得（キーレス）。
+// lastAt は最後に価格が付いた時刻（epoch ミリ秒・不明なら null）。休場中の止まった足を判定しないために使う。
 const fetchCandles = async (
   symbol: string,
   interval: string,
   range = '1mo',
-): Promise<{ candles: Candle[]; currentRate: number }> => {
+): Promise<{ candles: Candle[]; currentRate: number; lastAt: number | null }> => {
   const url =
     `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}` +
     `?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}`;
@@ -381,7 +383,8 @@ const fetchCandles = async (
     (await res.json()) as {
       chart?: {
         result?: {
-          meta?: { regularMarketPrice?: number };
+          meta?: { regularMarketPrice?: number; regularMarketTime?: number };
+          timestamp?: (number | null)[];
           indicators?: {
             quote?: { open?: (number | null)[]; high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[] }[];
           };
@@ -406,7 +409,7 @@ const fetchCandles = async (
   }
   const currentRate = Number(r?.meta?.regularMarketPrice);
   if (candles.length === 0 || !Number.isFinite(currentRate)) throw new Error(`Yahoo: 足不足 (${symbol})`);
-  return { candles, currentRate };
+  return { candles, currentRate, lastAt: yahooLastTradeMs(r?.meta, r?.timestamp) };
 };
 
 // currency-strength Worker の /flow（毎時更新の KV キャッシュ）から個人投資家の建玉を取得。失敗は null。
@@ -477,12 +480,21 @@ const runRrDetection = async (env: Env): Promise<boolean> => {
       const symbol = SL_YAHOO_SYMBOL[inst];
       if (!symbol) continue;
       const tfStructures: { tf: SlTimeframe; structure: SlStructure; candles: Candle[]; direction: SlDirection | null }[] = [];
+      let stale = false;
       for (const tf of RR_TFS) {
-        const { candles, currentRate } = await fetchCandles(symbol, SL_YAHOO_INTERVAL[tf]);
+        const { candles, currentRate, lastAt } = await fetchCandles(symbol, SL_YAHOO_INTERVAL[tf]);
+        // 休場中（週末・祝日・金の毎日の休み）は足が止まっていて、同じ好機が休みのたびに繰り返し届くため見送る。
+        // 最初の足（15分足）で分かるので、残りの足は取らない。
+        if (isQuoteStale(lastAt, now)) {
+          console.log(`RR検知: ${inst} は価格が ${quoteAgeLabel(lastAt!, now)}から止まっている（休場中）ため見送り`);
+          stale = true;
+          break;
+        }
         // 方向は TF分析ページと同じくダウ理論（確定足のスイング）で決める。レンジ・転換の兆しは対象外。損切りは構造的ライン。
         const direction = dowDirection(analyzeDow(candles.slice(0, -1)));
         tfStructures.push({ tf, structure: computeStructure(candles, currentRate), candles, direction });
       }
+      if (stale) continue;
       // 条件を満たしたTFを全件通知（最良1件に集約しない＝粒度を上げる）。
       // ペアごとの一般的なスプレッドをリスクに足しリワードから引いた、実質 RR で判定する。
       const setups = scanStructuralRrAll(tfStructures, inst, RR_MIN, typicalSpreadPips(inst));
@@ -566,6 +578,7 @@ const runRrDetection = async (env: Env): Promise<boolean> => {
 //   足の取得を減らすため、ラインは 30分ごとに求め直して meta に控える。
 // - 5分ごとに 5分足の直近2本（形成中を含む）を見て、高値〜安値がライン ± 許容幅に掛かったら通知。
 // - 同じペア・時間足・ラインは 4時間に1回まで。Discord が未設定なら何もしない（足も取らない）。
+// - 最後に価格が付いてから30分を超えていれば（休場中）見送る（quoteFreshness.ts）。RR好機も同じ。
 // - その時間足の直近60本のチャート画像（ライン・許容幅・現在値つき）を添えて送る（chartPng.ts）。
 // ---------------------------------------------------------------------------
 const RV_INSTRUMENTS = RR_INSTRUMENTS; // XAU/USD・USD/JPY・EUR/USD・GBP/USD
@@ -667,7 +680,12 @@ const runRoleRevDetection = async (env: Env): Promise<void> => {
     const symbol = SL_YAHOO_SYMBOL[inst];
     if (!symbol) continue;
     try {
-      const { candles, currentRate } = await fetchCandles(symbol, '5m', '1d');
+      const { candles, currentRate, lastAt } = await fetchCandles(symbol, '5m', '1d');
+      // 休場中は「直近2本」が最後の取引日の引け際の足のまま変わらず、同じタッチが4時間ごとに届くため見送る。
+      if (isQuoteStale(lastAt, now)) {
+        console.log(`ローリバ検知: ${inst} は価格が ${quoteAgeLabel(lastAt!, now)}から止まっている（休場中）ため見送り`);
+        continue;
+      }
       const recent = candles.slice(-2); // 直前の確定足と形成中の足（5分ごとの走査の間をカバー）
       const digits = RV_DIGITS[inst] ?? 5;
       for (const { tf, line } of targets) {
