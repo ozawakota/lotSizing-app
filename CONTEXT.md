@@ -28,20 +28,23 @@ _Avoid_: rush hour, peak (too informal)
 ### Price-move alerting
 
 **Price-move alert**:
-A push notification sent to the user when USD/JPY moves sharply. It is a server-side concern: the monitoring runs independently of any open browser tab.
+A push notification sent to the user when one of the **alert pairs** (GBP/JPY, GBP/USD, AUD/USD, XAU/USD) moves sharply. It is a server-side concern: the monitoring runs independently of any open browser tab.
 _Avoid_: notification, signal (too generic)
 
-**Rolling 5-minute move**:
-The trigger metric — the absolute difference between the current spot price and the spot price from 5 minutes ago: `|price(now) − price(now − 5min)|`. Measured on a **rolling** window sampled by polling, **not** aligned to fixed 5-minute candle boundaries and **not** derived from candle high−low or open−close.
-_Avoid_: candle range, volatility, 5-minute candle (these imply OHLC, which this metric is not)
+**Rolling 15-minute range**:
+The trigger metric — the **high − low** of the **Spot price** over the **past 15 minutes**, measured on a **rolling** window sampled by polling (about once a minute). It is **not** aligned to fixed 15-minute candle boundaries and is **not** "now vs. 15 minutes ago": a move up and back within the window still counts.
+_Avoid_: 15-minute candle, 15分足 (implies fixed candle boundaries); "Rolling 5-minute move" (superseded — the window is 15 minutes and the metric is the range, not a two-point difference).
 
 **Alert threshold**:
-The move size that fires an alert. Currently **25 pips** (0.25 yen for USD/JPY).
+The range size that fires an alert, set per pair: **25 pips** for FX pairs (0.25 yen for GBP/JPY; 0.0025 for GBP/USD and AUD/USD), and **20 dollars** for XAU/USD (gold does not use pips; 8 dollars fired too often at gold's price level).
+
+**Alert cooldown**:
+After a pair fires, that pair is not measured again for a while, so one sharp move does not produce repeated alerts: **15 minutes** by default, **60 minutes** for XAU/USD.
 
 ### Currency strength
 
 **Currency strength** (通貨強弱):
-An **OANDA-style cumulative momentum score** (per ADR-0005): for each of the app's **8 currencies**, the **sum of its log changes against each of the other 7** (derived via JPY cross), **accumulated from a chosen start point** with the start fixed at **0**. Positive = bought/strengthening, negative = sold/weakening. Scores are relative and sum to ~0 at every point — a currency is "strong" only relative to the others, never in absolute terms. Distinct from a **Spot price** (one rate at one instant) and a **Rolling 5-minute move** (a single-pair spike metric).
+An **OANDA-style cumulative momentum score** (per ADR-0005): for each of the app's **8 currencies**, the **sum of its log changes against each of the other 7** (derived via JPY cross), **accumulated from a chosen start point** with the start fixed at **0**. Positive = bought/strengthening, negative = sold/weakening. Scores are relative and sum to ~0 at every point — a currency is "strong" only relative to the others, never in absolute terms. Distinct from a **Spot price** (one rate at one instant) and a **Rolling 15-minute range** (a single-pair spike metric).
 _Avoid_: momentum, trend, index (too generic); "strong currency" as an absolute claim; "average % change" (superseded — it is now a **sum of log changes**).
 
 **Strength start point** (起点):
@@ -56,11 +59,11 @@ _Avoid_: "hourly recompute", "single snapshot" (superseded — see ADR-0005); "G
 
 - **"毎時" (hourly) → now a cumulative-from-start-point view.** Design history: ADR-0002 (GAS cron, rejected — "no GAS") → ADR-0003 (keyless daily, on-demand — rejected — "want hourly-moving values") → ADR-0004 (Cloudflare Worker snapshot per hour) → **ADR-0005 (current): OANDA-style cumulative log strength on Cloudflare, start point 4時間前/当日/年初, line chart.** The client auto-refreshes hourly while open, but the metric is now a running cumulative from a **Strength start point**, not a single-hour window.
 
-- **"5-minute candle" (5分足)** — In common trading language this implies OHLC candle data (open/high/low/close on fixed boundaries). In *this* project the trigger is a **Rolling 5-minute move** on spot price, which is deliberately *not* candle-based. When someone says "5分足で25pips変化", they mean the rolling spot difference, not a candle's range.
+- **"15-minute candle" (15分足)** — In common trading language this implies OHLC candle data on fixed boundaries. In *this* project the trigger is a **Rolling 15-minute range**: the high − low over the past 15 minutes from now, not a fixed candle. When someone says "15分足で25pips動いたら", they mean the rolling range, not a confirmed candle's range. (Earlier versions of this glossary described a 5-minute two-point difference; that is no longer the rule.)
 
 ## Example dialogue
 
-> **Trader:** ドル円が5分足で25pips動いたら通知して。
-> **Dev:** 「5分足」でも、確定ローソクの高値−安値ではなく、**今の値 − 5分前の値**の絶対値で判定します。25 pips = 0.25円ですね。
+> **Trader:** ポンド円が15分足で25pips動いたら通知して。
+> **Dev:** 「15分足」でも、確定ローソクではなく、**今から過去15分間の高値−安値**で判定します。25 pips = 0.25円ですね。一度鳴ったら、そのペアは15分間休止します。
 > **Trader:** それでいい。データはどこから？
 > **Dev:** GOOGLEFINANCE経由は15〜20分遅延なので使えません。分単位で更新される**スポット価格のRate source**が別途必要です。
