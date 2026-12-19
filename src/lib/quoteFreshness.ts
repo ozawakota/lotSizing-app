@@ -4,6 +4,8 @@
 // 休み（クールダウン）が明けるたびに同じ通知が繰り返し届いてしまう。
 // そこで「最後に価格が付いた時刻」が古ければ、そのペアはその回の判定を見送る。
 // 曜日や時刻を決め打ちしないので、祝日や夏時間の切り替えにもそのまま効く。
+// 念のため、FX・金の週末の休場（ニューヨーク時間の金曜 17 時〜日曜 17 時）は、価格の時刻に関係なく判定しない
+// （isNyWeekendClosed）。Yahoo が週末に新しい時刻を返しても、週末の通知は止まる。
 
 /** これより古ければ「市場が閉まっている（価格が止まっている）」とみなす。 */
 export const MAX_QUOTE_AGE_MS = 30 * 60 * 1000;
@@ -35,4 +37,27 @@ export function yahooLastTradeMs(meta: { regularMarketTime?: unknown } | undefin
 /** ログ用: 何分前に止まったか（例: "1440分前"）。 */
 export function quoteAgeLabel(lastAtMs: number, nowMs: number): string {
   return `${Math.max(0, Math.round((nowMs - lastAtMs) / 60_000))}分前`;
+}
+
+const NY_PARTS = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  weekday: 'short',
+  hour: 'numeric',
+  hourCycle: 'h23',
+});
+
+/**
+ * FX・金の週末の休場中か（ニューヨーク時間の金曜 17:00 〜 日曜 17:00）。
+ * FX は NY の金曜 17 時に閉まり日曜 17 時に開く。金先物（CME）は日曜 18 時に開くが、その 1 時間は isQuoteStale で止まる。
+ * ニューヨークの時間帯で計算するので、夏時間の切り替えでもずれない。
+ */
+export function isNyWeekendClosed(nowMs: number): boolean {
+  const parts = NY_PARTS.formatToParts(new Date(nowMs));
+  const weekday = parts.find((p) => p.type === 'weekday')?.value ?? '';
+  const hour = Number(parts.find((p) => p.type === 'hour')?.value);
+  if (!Number.isFinite(hour)) return false;
+  if (weekday === 'Sat') return true;
+  if (weekday === 'Fri') return hour >= 17;
+  if (weekday === 'Sun') return hour < 17;
+  return false;
 }

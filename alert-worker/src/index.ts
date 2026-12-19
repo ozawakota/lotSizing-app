@@ -46,7 +46,7 @@ import { analyzeDow, dowDirection } from '../../src/lib/dow';
 import { instrumentToFlowPair, retailBias, type FlowSnapshot, type PairFlow, type RetailBias } from '../../src/lib/flow';
 // 出来高フィルタ（RR好機通知）。CME先物の出来高から参加度/ダイバージェンスを判定。計算はフロントと共有。
 import { computeVolumeIndicators, RVOL_LABEL, VOLUME_SOURCES } from '../../src/lib/volume';
-import { isQuoteStale, quoteAgeLabel, yahooLastTradeMs } from '../../src/lib/quoteFreshness';
+import { isNyWeekendClosed, isQuoteStale, quoteAgeLabel, yahooLastTradeMs } from '../../src/lib/quoteFreshness';
 // Discord の Webhook へのアラート通知（中身の組み立てはフロントのテストと共有）。
 import { discordPayload, isDiscordWebhookUrl } from '../../src/lib/discord';
 // ロールリバーサルのラインへのタッチ判定・通知文（フロントのテストと共有）。
@@ -467,6 +467,8 @@ const pageRrFor = async (env: Env, inst: string, now: number): Promise<PageRr | 
 // 走査したら true（同じ回にローリバの走査を重ねず、1回あたりの外部リクエスト数の上限 50 に収めるため）。
 const runRrDetection = async (env: Env): Promise<boolean> => {
   const now = Date.now();
+  // 週末の休場中（NY 時間の金曜17時〜日曜17時）は、足も取らずに見送る（価格の時刻による判定の念押し）。
+  if (isNyWeekendClosed(now)) return false;
   // 15分ゲート（毎分 scheduled されても走査は15分に1回）。
   const last = Number((await getMeta(env, 'rr_last_run')) ?? '0');
   if (now - last < RR_SCAN_INTERVAL_MS) return false;
@@ -578,7 +580,8 @@ const runRrDetection = async (env: Env): Promise<boolean> => {
 //   足の取得を減らすため、ラインは 30分ごとに求め直して meta に控える。
 // - 5分ごとに 5分足の直近2本（形成中を含む）を見て、高値〜安値がライン ± 許容幅に掛かったら通知。
 // - 同じペア・時間足・ラインは 4時間に1回まで。Discord が未設定なら何もしない（足も取らない）。
-// - 最後に価格が付いてから30分を超えていれば（休場中）見送る（quoteFreshness.ts）。RR好機も同じ。
+// - 週末（NY 時間の金曜17時〜日曜17時）と、最後に価格が付いてから30分を超えているとき（休場中）は見送る
+//   （quoteFreshness.ts）。RR好機も同じ。
 // - その時間足の直近60本のチャート画像（ライン・許容幅・現在値つき）を添えて送る（chartPng.ts）。
 // ---------------------------------------------------------------------------
 const RV_INSTRUMENTS = RR_INSTRUMENTS; // XAU/USD・USD/JPY・EUR/USD・GBP/USD
@@ -669,6 +672,8 @@ const rrChart = async (candles: Candle[], setup: RrSetup): Promise<Uint8Array | 
 const runRoleRevDetection = async (env: Env): Promise<void> => {
   if (!isDiscordWebhookUrl(env.DISCORD_WEBHOOK_URL)) return;
   const now = Date.now();
+  // 週末の休場中（NY 時間の金曜17時〜日曜17時）は、ラインも足も取らずに見送る。
+  if (isNyWeekendClosed(now)) return;
   const last = Number((await getMeta(env, 'rv_last_run')) ?? '0');
   if (now - last < RV_SCAN_INTERVAL_MS) return;
   await setMeta(env, 'rv_last_run', String(now));
